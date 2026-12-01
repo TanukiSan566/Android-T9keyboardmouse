@@ -1378,6 +1378,8 @@ static void disable_mouse_mode(bool notify) {
 static void rotate_vec(int dx, int dy, int *out_dx, int *out_dy);
 static void rotate_vec_swipe(int dx, int dy, int *out_dx, int *out_dy);
 static void refresh_rotation(long tnow);
+static int  helper_rotation(void);          /* 红点助手(Display.getRotation)给出的旋转值, 无效返回 -1 */
+static void sync_rotation_now(void);        /* 取方向向量前即时同步一次旋转(便宜, 不起子进程) */
 
 /* 前向声明: g_rotation 真正定义在后面"屏幕旋转检测"一节 */
 static int g_rotation;
@@ -2162,6 +2164,11 @@ static void refresh_rotation(long tnow) {
                                             refresh_manual_rotation() 里设好，
                                             不再跑下面的自动检测 */
     if (!g_cfg.auto_rotate) return;
+    /* v76: 红点助手每秒都会把 Display.getRotation() 写进 keymouse_ptr 第一个字段，
+     * 这是系统给的权威值。dumpsys 文本解析实测会命中无关/过期的 ROTATION_x
+     * (显示器实际 rot=0 却报 3；真的转到 1/3 时又一直报 0)，所以助手在线时
+     * 完全不再跑 dumpsys，只在助手没起来(文件不存在/超过3秒没更新)时才退回去。 */
+    if (helper_rotation() >= 0) { sync_rotation_now(); return; }
     if (tnow < g_rotate_next_check) return;
     g_rotate_next_check = tnow + g_cfg.rotate_poll_ms;
     int raw = detect_rotation();
@@ -3053,6 +3060,7 @@ static void refresh_speed_config(long tnow) {
  * 期望的相反)，把 --rotate-sign 改成 -1 即可翻转，无需改算法。 */
 static void rotate_vec(int dx, int dy, int *out_dx, int *out_dy) {
     if (!g_cfg.auto_rotate) { *out_dx = dx; *out_dy = dy; return; }
+    sync_rotation_now();   /* 用方向前先对一次真实旋转，不依赖主循环的轮询时机 */
     int r = ((g_rotation * g_cfg.rotate_sign) % 4 + 4) % 4;
     switch (r) {
         case 1: *out_dx = -dy; *out_dy = dx;  break;   /* 90 度 */
@@ -3086,6 +3094,7 @@ static void rotate_vec(int dx, int dy, int *out_dx, int *out_dy) {
  * 的可能，所以不再需要 swipe_rotate_sign 那种符号开关。 */
 static void rotate_vec_swipe(int dx, int dy, int *out_dx, int *out_dy) {
     if (!g_cfg.auto_rotate) { *out_dx = dx; *out_dy = dy; return; }
+    sync_rotation_now();   /* 2468 单击很短，主循环来不及轮询，所以在这里即时同步 */
     if (g_rotation % 2 != 0) {
         *out_dx = -dx;
         *out_dy = -dy;
@@ -3726,6 +3735,52 @@ static void dot_helper_stop(void) {
     kill(g_dot_pid, SIGKILL);
     waitpid(g_dot_pid, NULL, 0);
     g_dot_pid = -1;
+}
+
+/* 读红点助手写的 keymouse_ptr 第一个字段 = Display.getRotation()。
+ * 助手只要在跑(且收到过一次真实指针事件)就每秒至少重写一次；超过 3 秒没更新
+ * 就当它不在线，返回 -1，让调用方退回 dumpsys 检测。 */
+static int helper_rotation(void) {
+    if (!g_ptr_path[0]) return -1;
+    struct stat st;
+    if (stat(g_ptr_path, &st) != 0) return -1;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    long nowr = (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    long mt = (long)st.st_mtim.tv_sec * 1000L + st.st_mtim.tv_nsec / 1000000L;
+    long age = nowr - mt;
+    if (age > 3000 || age < -5000) return -1;
+    FILE *f = fopen(g_ptr_path, "r");
+    if (!f) return -1;
+    int rot = -1;
+    if (fscanf(f, "%d", &rot) != 1) rot = -1;
+    fclose(f);
+    if (rot < 0 || rot > 3) return -1;
+    return rot;
+}
+
+/* 即时把 g_rotation 对到助手给的真实旋转 (已叠加 rotate_base/flip180)。
+ * 助手给的是系统 API 的直接结果，不需要 dumpsys 那种“连续两次命中”的防抖，
+ * 变了就立刻生效；80ms 内重复调用直接返回(方向键按住时每个 tick 都会进来)。
+ * 手动方向覆盖开着时不动 g_rotation。 */
+static long s_rot_sync_next = 0;
+static void sync_rotation_now(void) {
+    long tn = now_ms();
+    refresh_manual_rotation(tn);
+    if (g_manual_rotation >= 0 || !g_cfg.auto_rotate) return;
+    if (tn < s_rot_sync_next) return;
+    s_rot_sync_next = tn + 80;
+    int raw = helper_rotation();
+    if (raw < 0) return;
+    g_last_raw_rotation = raw;
+    int r = ((raw - effective_rotate_base()) % 4 + 4) % 4;
+    g_rotate_pending = -1;
+    g_rotate_pending_count = 0;
+    if (r != g_rotation) {
+        logmsg("屏幕旋转变化: rotation=%d (原始值=%d, rotate_base=%d, flip180=%d, 来源: 助手 Display.getRotation)",
+               r, raw, g_cfg.rotate_base, g_cfg.flip180 ? 1 : 0);
+        g_rotation = r;
+    }
 }
 
 /* 用系统里鼠标指针的真实坐标(显示器当前方向下的像素坐标)校正 g_cur。
