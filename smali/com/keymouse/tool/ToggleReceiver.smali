@@ -166,6 +166,24 @@
 
     :cond_toggle_lang_done
     .local v3, "langEn":Z
+    # 鼠标开启: 弹圆环方向选择器(滑动选择，见 ring_src/RingPicker.java)；圆环建失败才退回下面的文字卡片+按钮。
+    # 鼠标关闭: 先把可能还在的圆环收掉，再走下面的"已关闭"提示。
+    if-eqz v1, :cond_ring_off
+
+    xor-int/lit8 v9, v3, 0x1
+
+    invoke-static {v0, v9}, Lcom/keymouse/tool/RingPicker;->show(Landroid/content/Context;Z)Z
+
+    move-result v9
+
+    if-eqz v9, :cond_ring_next
+
+    return-void
+
+    :cond_ring_off
+    invoke-static {}, Lcom/keymouse/tool/RingPicker;->dismiss()V
+
+    :cond_ring_next
     if-eqz v1, :cond_off
 
     if-eqz v3, :cond_on_zh
