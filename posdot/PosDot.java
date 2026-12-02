@@ -84,7 +84,7 @@ public final class PosDot {
         try {
             Context app = ctx.getApplicationContext();
             if (app == null) app = ctx;
-            WindowManager wm = (WindowManager) app.getSystemService("window");
+            WindowManager wm = (WindowManager) OvTop.wm(app);   // v79: 无障碍服务可用时用 2032，画在小窗上面
             float density = app.getResources().getDisplayMetrics().density;
             File dir = app.getFilesDir();
             sDensity = density;
@@ -102,8 +102,8 @@ public final class PosDot {
             sWin = v.win;
             v.setVisibility(View.INVISIBLE);
 
-            // 2038=TYPE_APPLICATION_OVERLAY; 0x318=NOT_FOCUSABLE|NOT_TOUCHABLE|LAYOUT_IN_SCREEN|LAYOUT_NO_LIMITS
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(sWin, sWin, 2038, 0x318, -3);
+            // OvTop.type(): 2032=TYPE_ACCESSIBILITY_OVERLAY(优先) 或 2038=TYPE_APPLICATION_OVERLAY; 0x318=NOT_FOCUSABLE|NOT_TOUCHABLE|LAYOUT_IN_SCREEN|LAYOUT_NO_LIMITS
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(sWin, sWin, OvTop.type(), 0x318, -3);
             lp.gravity = 0x33; // TOP|LEFT
             wm.addView(v, lp);
 
@@ -192,6 +192,10 @@ public final class PosDot {
 
     static void tick() {
         if (sDot == null) return;
+        if (OvTop.needRebuild()) {      // v79: 无障碍服务后连上/断开/重启时换层重建
+            OvTop.rebuild();
+            return;
+        }
         long nowMs = System.currentTimeMillis();
         refreshCursorFlags(nowMs);
         refreshTheme(nowMs);

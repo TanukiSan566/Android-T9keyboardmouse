@@ -1,0 +1,18 @@
+以下文件按仓库路径(相对 Android-T9keyboardmouse/)存放，直接覆盖到仓库同路径即可:
+PATHS.txt
+assets/keymouse
+keymouse.c
+ovtop_src/OvTop.java
+ovtop_src/stubs/com/keymouse/tool/CursorA11yService.java
+ovtop_src/stubs/com/keymouse/tool/CursorHit.java
+ovtop_src/stubs/com/keymouse/tool/PosDot.java
+posdot/PosDot.java
+ring_src/RingPicker.java
+smali/com/keymouse/tool/OvTop.smali
+smali/com/keymouse/tool/PosDot.smali
+smali/com/keymouse/tool/RingPicker$1.smali
+smali/com/keymouse/tool/RingPicker.smali
+tools/gen_ovtop_smali.sh
+
+本次容器内的绝对路径(源码位置): /home/claude/a/Android-T9keyboardmouse/
+已构建 APK: keymouse-v79-pip-cursor-top-debug-signed.apk

@@ -26,7 +26,7 @@
     .registers 2
 
     .prologue
-    .line 177
+    .line 197
     iput-object p1, p0, Lcom/keymouse/tool/RingPicker$1;->this$0:Lcom/keymouse/tool/RingPicker;
 
     invoke-direct {p0}, Ljava/lang/Object;-><init>()V
@@ -40,7 +40,7 @@
     .registers 4
 
     .prologue
-    .line 179
+    .line 199
     iget-object v0, p0, Lcom/keymouse/tool/RingPicker$1;->this$0:Lcom/keymouse/tool/RingPicker;
 
     # getter for: Lcom/keymouse/tool/RingPicker;->closed:Z
@@ -50,19 +50,19 @@
 
     if-eqz v0, :cond_9
 
-    .line 182
+    .line 202
     :cond_8
     :goto_8
     return-void
 
-    .line 180
+    .line 200
     :cond_9
     iget-object v0, p0, Lcom/keymouse/tool/RingPicker$1;->this$0:Lcom/keymouse/tool/RingPicker;
 
     # invokes: Lcom/keymouse/tool/RingPicker;->step()V
     invoke-static {v0}, Lcom/keymouse/tool/RingPicker;->access$100(Lcom/keymouse/tool/RingPicker;)V
 
-    .line 181
+    .line 201
     iget-object v0, p0, Lcom/keymouse/tool/RingPicker$1;->this$0:Lcom/keymouse/tool/RingPicker;
 
     # getter for: Lcom/keymouse/tool/RingPicker;->closed:Z

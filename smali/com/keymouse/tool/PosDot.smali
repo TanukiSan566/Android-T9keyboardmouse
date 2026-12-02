@@ -670,9 +670,7 @@
 
     .line 87
     :goto_1
-    const-string v2, "window"
-
-    invoke-virtual {p0, v2}, Landroid/content/Context;->getSystemService(Ljava/lang/String;)Ljava/lang/Object;
+    invoke-static {p0}, Lcom/keymouse/tool/OvTop;->wm(Landroid/content/Context;)Ljava/lang/Object;
 
     move-result-object v2
 
@@ -794,7 +792,9 @@
 
     sget v4, Lcom/keymouse/tool/PosDot;->sWin:I
 
-    const/16 v5, 0x7f6
+    invoke-static {}, Lcom/keymouse/tool/OvTop;->type()I
+
+    move-result v5
 
     const/16 v6, 0x318
 
@@ -972,6 +972,17 @@
 
     .line 195
     :cond_1
+    invoke-static {}, Lcom/keymouse/tool/OvTop;->needRebuild()Z
+
+    move-result v0
+
+    if-eqz v0, :ovtop_ok
+
+    invoke-static {}, Lcom/keymouse/tool/OvTop;->rebuild()V
+
+    return-void
+
+    :ovtop_ok
     invoke-static {}, Ljava/lang/System;->currentTimeMillis()J
 
     move-result-wide v12
