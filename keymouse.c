@@ -1593,6 +1593,18 @@ static void set_grab(int fd, int grab) {
     ioctl(fd, EVIOCGRAB, grab);
 }
 
+/* v80: 透传虚拟键盘常驻 (修复 B 站评论/弹幕框一点就整页刷新)。
+ * 实测(adb logcat, 2026-12-02): 每次创建/销毁 keymouse-virtual-passthrough, Android 的
+ * InputReader 都会重新配置输入设备, 系统 Configuration 在 "dpad/v" 和 "-nav/h" 之间翻转
+ * (CONFIG_NAVIGATION|CONFIG_KEYBOARD_HIDDEN)。没声明这两项 configChanges 的应用(B 站详情页等)
+ * 会被整页 relaunch——点输入框 -> 输入法弹出 -> 自动暂停鼠标(销毁设备) -> 配置翻转 -> 页面重建
+ * -> 输入法被收 -> 2.5 秒后恢复鼠标(创建设备) -> 再翻转，就是"点一下就刷新"的循环。
+ * 解决: 设备只在守护进程启动时建一次，之后开/关/输入法暂停只切换 grab，不再增删设备，
+ * 系统配置不再变化。字母键本来就没注册(见 create_passthrough_device)，T9 不会误判有实体键盘。
+ * 如需恢复旧行为: 编译加 -DKM_KEEP_PASS=0 */
+#ifndef KM_KEEP_PASS
+#define KM_KEEP_PASS 1
+#endif
 static int g_pass_kind = 0;      /* 0 没有  1 通用透传键盘  2 克隆的真键盘(全局防抖用) */
 static void pass_destroy(void) {
     if (g_pass_fd >= 0) {
@@ -1665,7 +1677,7 @@ static void disable_mouse_mode(bool notify) {
      * QWERTY 键盘接着"，T9 就进不去数字输入模式。销毁它完全不影响真实
      * 数字键的送达，因为那些是主键盘设备(g_kbd_fd)在刚刚 ungrab 之后
      * 直接原生送达系统的，跟这个透传设备无关。 */
-    if (!g_deb_global_active) pass_destroy();
+    if (!g_deb_global_active && !KM_KEEP_PASS) pass_destroy();
     held_up = held_down = held_left = held_right = false;
     g_scroll_up.held = g_scroll_up.active = false;
     g_scroll_down.held = g_scroll_down.active = false;
@@ -5302,7 +5314,7 @@ static void deb_update_global(long tnow, int *timeout_ms) {
         logmsg("全局防抖: 已启用(独占主键盘，清洗后经克隆键盘转发) 防抖=%dms 幽灵过滤=%dms", g_deb_ms, g_deb_ghost_ms);
     } else {
         g_deb_global_active = false;
-        if (!g_enabled) { set_grab(g_kbd_fd, 0); pass_destroy(); }
+        if (!g_enabled) { set_grab(g_kbd_fd, 0); if (!KM_KEEP_PASS) pass_destroy(); else pass_ensure(1); }
         logmsg("全局防抖: 已停用(释放主键盘)");
     }
 }
@@ -5740,6 +5752,10 @@ int main(int argc, char **argv) {
         return 4;
     }
     g_mouse_fd = uimouse;
+#if KM_KEEP_PASS
+    /* 透传键盘启动时建一次、常驻(见 KM_KEEP_PASS 注释)；失败不致命，enable_mouse_mode() 里还会再试 */
+    if (pass_ensure(1) != 0) logmsg("警告: 启动时创建透传键盘失败，将在开启鼠标时重试");
+#endif
 
     /* 注意: "未占用按键透传"虚拟键盘 (g_pass_fd) 不再在这里创建。
      * 它注册了全量 KEY_* 位 (包括整套字母键)，Android 会把它当成一个
