@@ -4433,10 +4433,15 @@ static void on_cmd_signal(int sig) {
  *          rot=当前屏幕方向 0~3(助手给的 Display.getRotation，减去 rotate_base)，-1 未知(App 自己取)
  *      App -> 守护进程: keymouse_ring_state \"<gen> <1|0>\\n\"  1=圆环已显示 0=已收起(或没能显示)
  *      方向设置本身仍由 App 写进 keymouse_manual_rot.cfg，守护进程读法不变。
- * 兜底: App 4 秒内没有回执(没弹出)就结束圆环、把光标还回来；无论如何 12 秒封顶。
+ * v78 交互: 按住(触摸/方向键)期间圆环一直在，不倒计时；松手后圆环用 3 秒慢慢淡出，
+  *   淡出期间任何触摸/方向键都能重新选择并取消淡出；淡到全透明 = 选定，App 写入方向并大震动。
+  *   命令文件后面多两个字段 "<seq> <held>": seq=方向键按下次数，held=方向键是否还按着。
+  * 兜底: App 4 秒内没有回执(没弹出)就结束圆环、把光标还回来；App 每秒刷新回执文件当心跳，
+  *   6 秒没刷新视为 App 已死；极端情况 10 分钟封顶。
  * 全过程都写 [ring] 行。 */
 #define RING_WAIT_APP_MS 4000
-#define RING_MAX_MS      12000
+#define RING_MAX_MS      600000      /* 只是极端兜底: 正常寿命由 App 心跳决定(按住/选择期间圆环不会消失) */
+#define RING_HB_STALE_S  6           /* App 心跳(keymouse_ring_state 的修改时间)超过这么多秒没更新 = App 已死 */
 #define RING_POLL_MS     40
 static long g_ring_gen = 0;
 static long g_ring_begin_ms = 0;
@@ -4444,6 +4449,8 @@ static bool g_ring_seen = false;       /* App 已回执\"圆环已显示\" */
 static int  g_ring_pos = -1;
 static int  g_ring_fin = 0;
 static int  g_ring_rot = -1;
+static long g_ring_seq = 0;            /* 方向键每按下一次 +1，App 靠它知道\"又选了一次\"(反悔期内可重复选择) */
+static int  g_ring_held = 0;           /* 1 = 现在还有方向键/中间键按着(App 此时不倒计时、不淡化) */
 static unsigned g_ring_swallow = 0;    /* 被圆环吞掉按下的键(位)，它们的松开/连发也要吞 */
 static int  g_ring_fd = -1;
 static char g_ring_cmd_path[300] = "", g_ring_state_path[300] = "";
@@ -4477,7 +4484,7 @@ static void ring_write_cmd(void) {
         fchmod(g_ring_fd, 0666);              /* umask(027) 会把它变成 0640，App 读不了 */
     }
     char buf[48];
-    int n = snprintf(buf, sizeof(buf), "%014ld %2d %d %2d\n", g_ring_gen, g_ring_pos, g_ring_fin, g_ring_rot);
+    int n = snprintf(buf, sizeof(buf), "%014ld %2d %d %2d %06ld %d\n", g_ring_gen, g_ring_pos, g_ring_fin, g_ring_rot, g_ring_seq, g_ring_held);
     if (n > 0) { ssize_t r = pwrite(g_ring_fd, buf, (size_t)n, 0); (void)r; }
 }
 
@@ -4498,6 +4505,8 @@ static void ring_begin(void) {
     g_ring_pos = -1;
     g_ring_fin = 0;
     g_ring_swallow = 0;
+    g_ring_seq = 0;
+    g_ring_held = 0;
     int hr = helper_rotation();
     g_ring_rot = hr >= 0 ? ((hr - effective_rotate_base()) % 4 + 4) % 4 : g_rotation;
     unlink(g_ring_state_path);
@@ -4518,9 +4527,10 @@ static void ring_end(const char *why, bool tell_app) {
 
 static void ring_select(int slot, int code) {
     g_ring_pos = slot;
-    g_ring_fin = 1;
+    g_ring_seq++;                 /* 每按一次 +1: 反悔期内可以反复选择，App 每次都重新滚球 */
     ring_write_cmd();
-    logmsg("[ring] 方向键选择: 键码=%d -> 圆环位置=%d(%s)，通知 App 滚球并保存", code, slot,
+    logmsg("[ring] 方向键选择#%ld: 键码=%d -> 圆环位置=%d(%s)，通知 App 滚球(松手后 App 淡出 3 秒，期间可再选)", g_ring_seq, code,
+           slot,
            slot == 0 ? "中心=自动" : slot == 1 ? "上" : slot == 2 ? "右" : slot == 3 ? "下" : "左");
 }
 
@@ -4542,10 +4552,16 @@ static bool ring_key(const struct input_event *ev) {
     if (bit) {
         if (dn) {
             g_ring_swallow |= swbit;
-            if (g_ring_fin == 0) ring_select(ring_slot_of_key(code), code);
-            else logmsg("[ring] 已选定，忽略键码=%d", code);
+            g_ring_held = 1;                       /* 按着期间 App 不倒计时 */
+            ring_select(ring_slot_of_key(code), code);
         } else if (upv) {
             g_ring_swallow &= ~swbit;
+            int held = (g_ring_swallow & 31u) ? 1 : 0;
+            if (held != g_ring_held) {
+                g_ring_held = held;
+                ring_write_cmd();                  /* 全部松开: App 开始 3 秒淡出倒计时 */
+                if (!held) logmsg("[ring] 方向键全部松开，App 开始 3 秒反悔倒计时");
+            }
         }
         return true;
     }
@@ -4585,6 +4601,13 @@ static void ring_poll(long tnow, int *timeout_ms) {
     }
     if (!g_ring_seen && age > RING_WAIT_APP_MS) { ring_end("等了太久 App 没有弹出圆环", true); return; }
     if (age > RING_MAX_MS) { ring_end("圆环超时(守护进程兜底)", true); return; }
+    if (g_ring_seen && g_ring_state_path[0]) {          /* App 每秒刷新一次回执文件当心跳；它死了就别一直吞方向键、藏光标 */
+        struct stat hb;
+        if (stat(g_ring_state_path, &hb) == 0 && (long)(time(NULL) - hb.st_mtime) > RING_HB_STALE_S) {
+            ring_end("App 心跳丢失(圆环可能已异常退出)", true);
+            return;
+        }
+    }
     if (*timeout_ms < 0 || *timeout_ms > RING_POLL_MS) *timeout_ms = RING_POLL_MS;
 }
 

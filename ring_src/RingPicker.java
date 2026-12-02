@@ -4,6 +4,9 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.RadialGradient;
+import android.graphics.Shader;
+import android.graphics.SweepGradient;
 import android.graphics.Path;
 import android.graphics.Point;
 import android.graphics.RectF;
@@ -39,27 +42,33 @@ import java.util.Locale;
  *     横屏(1/3): 上=横屏正(1) 右=竖屏正(0) 下=横屏倒(3) 左=竖屏倒(2)
  *   中心 = 自动(-1)。
  *
- * 交互:
- *  - 手指在圆环上滑动: 球跟着手指走，球进入哪一块那一块就放大并带阴影，每换一块震动一下；
- *    抬手时选中抬起位置所在的块；抬在圆环外 = 球回到原位继续等；按下和抬起都在圆环外 = 取消；
+ * 交互 (v78):
+ *  - 按住(手指在圆环上 / 方向键没松)期间圆环一直在，不倒计时、不淡化；手指滑动球跟着走，
+ *    球进入哪一块那一块就放大并带阴影，每换一块轻震一下；
+ *  - 松手: 球滚到所选的块，圆环用 REGRET_MS(3 秒) 慢慢淡出——这 3 秒就是反悔时间。
+ *    淡出期间再碰一下圆环/再按方向键，淡出立刻取消(恢复完全不透明)，可以重复选择，直到满意；
+ *  - 淡到全透明 = 选择结束: 这时才保存方向并\"大震动\"一下告诉用户已经选好，然后圆环消失；
+ *  - 从头到尾没选过(只是弹出来后什么都没碰)，淡完直接收起，设置不变、不震动；
+ *  - 抬在圆环外 = 球回到上一次选的位置继续等；按下和抬起都在圆环外 = 取消；
  *  - 方向键: 守护进程接管按键(上/右/下/左 = 圆环对应位置，中间键 = 自动)，通过
- *    files/keymouse_ring_cmd 告诉这里，球沿凹槽滚过去(相邻块走圆弧，对面块穿过中心)，到位后长震并保存；
- *  - 守护进程回执: files/keymouse_ring_state 写 "<gen> <1|0>"(显示了/收起了)，
- *    守护进程据此在圆环收起后才把鼠标光标显示出来；圆环窗口本身也把系统箭头设成"不显示"；
- *  - 什么都不做，IDLE_MS 后自己收起，设置不变；
+ *    files/keymouse_ring_cmd 告诉这里(第 5 个字段 seq=按键次数，第 6 个字段 held=还按着没)，
+ *    球沿凹槽滚过去(相邻块走圆弧，对面块穿过中心)；
+ *  - 守护进程回执: files/keymouse_ring_state 写 \"<gen> <1|0>\"(显示了/收起了)，
+ *    显示期间每秒刷新一次当心跳；守护进程据此在圆环收起后才把鼠标光标显示出来；
  *  - 所有动作都写进 keymouse.log([ring] 行)，排查问题用。
+ * 外观: 半透明白色(约 50%)的泡泡，边缘一圈彩虹渐变描边，带一点高光弧。
  * 震动: 需要 VIBRATE 权限(清单里已加)；files 里有空文件 keymouse_ring_nohaptic 就不震动。
  */
 public final class RingPicker extends View {
-    static final int IDLE_MS = 3000;      // 没有任何操作多久自动收起
-    static final int FLASH_MS = 480;      // 选中、球滚到位后，保留多久再收起(让人看到选中了哪块)
+    static final int REGRET_MS = 3000;   // 松手后淡出多久 = 反悔时间(期间可以反复重选)
+    static final int HB_MS = 1000;       // 心跳: 多久刷新一次回执文件
     static final int ROLL_MIN_MS = 150;   // 球滚动最短/最长时间(随距离)
     static final int ROLL_MAX_MS = 600;
     static final int POLL_MS = 30;        // 多久看一次守护进程的命令文件
     static final int FRAME_MS = 16;       // 球的动画帧间隔
     static final int TICK_MS = 25;        // 滚过分界线的"轻震"时长
     static final int TICK_AMP = 140;      // 轻震强度(1~255，设备不支持调强度就忽略)
-    static final int DONE_MS = 260;       // 选定后的"长震"时长
+    static final int DONE_MS = 450;       // 选择结束(淡完)时的"大震动"时长
     static final int DONE_AMP = 255;
     static final int TICK_GAP_MS = 40;    // 两次轻震之间最短间隔
 
@@ -67,8 +76,10 @@ public final class RingPicker extends View {
     private static final float HOVER_SCALE = 1.06f;  // 设计稿实测: 悬停块内缘不动、外缘多出约 6%
     private static final float BALL_FRAC = 0.075f;   // 球半径 / 圆环外半径
 
-    // 槽位: 0=中心(自动) 1=上 2=右 3=下 4=左。颜色取自设计稿导出的 PNG。
-    private static final int[] COLORS = { 0xFF786BAF, 0xFFAF4184, 0xFFEF845C, 0xFF4FA9B5, 0xFF438A7B };
+    // 槽位: 0=中心(自动) 1=上 2=右 3=下 4=左。泡泡样式: 白色约 50% 透明 + 彩虹描边。
+    private static final int[] RAINBOW = { 0xFFFF5A5A, 0xFFFFB347, 0xFFFFF176, 0xFF6EE7A0, 0xFF5AC8FA, 0xFF9B7BFF, 0xFFFF6FD8, 0xFFFF5A5A };
+    private static final int TEXT_COLOR = 0xEE23233A;    // 白色泡泡上用深色字
+    private static final int BUBBLE_ALPHA = 0x80;        // 白色 50%
     // 外环每块的起始角(Android 角度: 0=3 点钟，顺时针为正)，每块扫过 90 度
     private static final float[] START = { 0f, 225f, 315f, 45f, 135f };
     // 每个槽位中轴线的角度
@@ -129,13 +140,17 @@ public final class RingPicker extends View {
         out[1] = fy + (ty - fy) * p;
     }
 
-    /** 命令文件一行 -> {gen, pos, fin, rot}；格式不对返回 null。 */
+    /** 命令文件一行 -> {gen, pos, fin, rot, seq, held}；格式不对返回 null。老格式(只有 4 个字段)seq/held 记 0。 */
     static long[] parseCmd(String line) {
         if (line == null) return null;
         String[] t = line.trim().split("\\s+");
         if (t.length < 4) return null;
         try {
-            return new long[] { Long.parseLong(t[0]), Long.parseLong(t[1]), Long.parseLong(t[2]), Long.parseLong(t[3]) };
+            long[] r = new long[6];
+            for (int i = 0; i < 4; i++) r[i] = Long.parseLong(t[i]);
+            r[4] = t.length >= 5 ? Long.parseLong(t[4]) : 0L;
+            r[5] = t.length >= 6 ? Long.parseLong(t[5]) : 0L;
+            return r;
         } catch (Throwable e) {
             return null;
         }
@@ -149,7 +164,10 @@ public final class RingPicker extends View {
     private final String rotPath, cmdPath, statePath, logPath, noHapticPath;
     private final long gen;                 // 0 = 守护进程没参与(单独运行)
     private final float cx, cy, rOut, rIn, rCenter, rHit, ra, rBall;
-    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);      // 外环块/中心的泡泡填充(白色半透明径向渐变)
+    private final Paint fillHot = new Paint(Paint.ANTI_ALIAS_FLAG);   // 悬停块: 更亮一点
+    private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);       // 彩虹描边(扫掠渐变)
+    private final Paint gloss = new Paint(Paint.ANTI_ALIAS_FLAG);     // 泡泡高光弧
     private final Paint txt = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ballP = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float[] tmp = new float[2];
@@ -165,10 +183,12 @@ public final class RingPicker extends View {
     private int rDur = 1;
     private boolean dragging = false;
     private boolean downOutside = false;
-    private boolean done = false;           // 已选定，正在收尾
-    private boolean finishPending = false;  // 球正在滚向选定的块，到位后长震
-    private long doneAt = 0;
-    private long lastAct = 0;
+    private boolean keyHeld = false;        // 守护进程说: 方向键还按着
+    private int pending = -1;               // 这次已经选了哪个槽位(-1 = 还没选过)；淡完才真正保存
+    private long fadeStart = 0;             // 松手后开始淡出的时刻(0 = 没在淡出: 正在操作)
+    private float fadeAlpha = 1f;
+    private long lastSeq = 0;               // 已处理的方向键序号
+    private long lastHb = 0;
     private long lastTick = 0;
     private long lastPoll = 0;
     private boolean closed = false;
@@ -222,7 +242,7 @@ public final class RingPicker extends View {
             sWm = wm;
             sRing = v;
             writeState(dir, gen0, 1);
-            v.start(pos, fin);
+            v.start(c);
             return true;
         } catch (Throwable t) {
             sRing = null;
@@ -279,12 +299,12 @@ public final class RingPicker extends View {
         rHit = rOut * 0.66f;         // 中心圆和外环之间的空隙，以这条线分界
         ra = (rIn + rHit) / 2f;      // 球的凹槽半径
         rBall = rOut * BALL_FRAC;
-        txt.setColor(0xFFFFFFFF);
+        txt.setColor(TEXT_COLOR);
         txt.setTypeface(Typeface.DEFAULT_BOLD);
         txt.setFakeBoldText(true);
         txt.setTextAlign(Paint.Align.LEFT);
-        fill.setStyle(Paint.Style.FILL);
         ballP.setStyle(Paint.Style.FILL);
+        initBubbleStyle();
         setLayerType(View.LAYER_TYPE_SOFTWARE, null);   // 阴影(setShadowLayer)在软件层最稳
         hideSystemPointer();
         sel = storedSlot();
@@ -316,13 +336,15 @@ public final class RingPicker extends View {
         }
     }
 
-    private void start(long pos, long fin) {
-        lastAct = SystemClock.uptimeMillis();
-        rlog("圆环已显示: 球在槽位" + hover + "(保存的方向值=" + values[sel] + ") 圆环半径=" + (int) rOut + "px");
+    private void start(long[] c0) {
+        lastHb = SystemClock.uptimeMillis();
+        rlog("圆环已显示: 球在槽位" + hover + "(保存的方向值=" + values[sel] + ") 圆环半径=" + (int) rOut + "px，松手后 " + REGRET_MS + "ms 淡出(反悔时间)");
         H.postDelayed(loop, POLL_MS);
-        if (fin == 1 && pos >= 0 && pos <= 4) {
-            rlog("显示前守护进程已收到方向键 pos=" + pos + "，立即选定");
-            finalizeTo((int) pos, "方向键(显示前)");
+        if (c0 != null && c0[4] > 0 && c0[1] >= 0 && c0[1] <= 4) {   // 显示前守护进程已收到方向键
+            lastSeq = c0[4];
+            keyHeld = c0[5] == 1;
+            rlog("显示前守护进程已收到方向键 pos=" + c0[1] + "，立即选择");
+            selectTo((int) c0[1], "方向键(显示前)");
         }
     }
 
@@ -354,30 +376,64 @@ public final class RingPicker extends View {
 
     // ---------------------------------------------------------------- 绘制
 
+    /** 泡泡样式: 白色约 50% 透明的径向渐变(边缘稍实、中间稍透) + 彩虹扫掠描边 + 高光弧。 */
+    private void initBubbleStyle() {
+        float f = rIn / rOut;
+        fill.setStyle(Paint.Style.FILL);
+        fill.setShader(new RadialGradient(cx, cy, rOut,
+                new int[] { argb(BUBBLE_ALPHA - 0x1C), argb(BUBBLE_ALPHA), argb(BUBBLE_ALPHA + 0x1A) },
+                new float[] { f, 0.86f, 1f }, Shader.TileMode.CLAMP));
+        fillHot.setStyle(Paint.Style.FILL);
+        fillHot.setShader(new RadialGradient(cx, cy, rOut,
+                new int[] { argb(BUBBLE_ALPHA + 0x10), argb(BUBBLE_ALPHA + 0x30), argb(BUBBLE_ALPHA + 0x48) },
+                new float[] { f, 0.86f, 1f }, Shader.TileMode.CLAMP));
+        rim.setStyle(Paint.Style.STROKE);
+        rim.setStrokeWidth(rOut * 0.028f);
+        rim.setShader(new SweepGradient(cx, cy, RAINBOW, null));
+        gloss.setStyle(Paint.Style.STROKE);
+        gloss.setStrokeCap(Paint.Cap.ROUND);
+        gloss.setStrokeWidth(rOut * 0.014f);
+        gloss.setColor(0xB0FFFFFF);
+    }
+
+    private static int argb(int a) {
+        if (a < 0) a = 0;
+        if (a > 255) a = 255;
+        return (a << 24) | 0x00FFFFFF;
+    }
+
     @Override
     protected void onDraw(Canvas cv) {
-        cv.drawColor(0x2E000000);                        // 很淡的遮罩，让圆环更突出
+        int a = Math.round(fadeAlpha * 255f);
+        if (a <= 0) return;
+        int sc = cv.saveLayerAlpha(0f, 0f, getWidth(), getHeight(), a);   // 淡出: 整个画面一起变透明
+        cv.drawColor(0x2E000000);                        // 很淡的遮罩，让白色泡泡更突出
         for (int i = 1; i <= 4; i++) if (i != hover) drawSegment(cv, i, false);
         if (hover != 0) drawCenter(cv, false, true, false);
         if (hover >= 1) drawSegment(cv, hover, true);
         else drawCenter(cv, true, true, false);
         drawBall(cv);
-        drawCenter(cv, hover == 0, false, true);         // 中心的字最后画，盖在球上面(球是深色半透明的，字仍清楚)
+        drawCenter(cv, hover == 0, false, true);         // 中心的字最后画，盖在球上面
+        cv.restoreToCount(sc);
     }
 
-    private void shadow(boolean on) {
-        if (on) fill.setShadowLayer(rOut * 0.075f, 0f, rOut * 0.012f, 0x66000000);
-        else fill.clearShadowLayer();
+    private void shadow(Paint p, boolean on) {
+        if (on) p.setShadowLayer(rOut * 0.075f, 0f, rOut * 0.012f, 0x55000000);
+        else p.clearShadowLayer();
     }
 
     private void drawCenter(Canvas cv, boolean hot, boolean shape, boolean text) {
         cv.save();
         if (hot) cv.scale(HOVER_SCALE, HOVER_SCALE, cx, cy);
         if (shape) {
-            fill.setColor(COLORS[0]);
-            shadow(hot);
-            cv.drawCircle(cx, cy, rCenter, fill);
-            shadow(false);
+            Paint fp = hot ? fillHot : fill;
+            shadow(fp, hot);
+            cv.drawCircle(cx, cy, rCenter, fp);
+            shadow(fp, false);
+            rim.setStrokeWidth(rOut * (hot ? 0.036f : 0.028f));
+            cv.drawCircle(cx, cy, rCenter, rim);
+            RectF g = new RectF(cx - rCenter * 0.80f, cy - rCenter * 0.80f, cx + rCenter * 0.80f, cy + rCenter * 0.80f);
+            cv.drawArc(g, 200f, 55f, false, gloss);      // 左上角一小段高光，像泡泡的反光
         }
         if (text) {
             float ts = rOut * 0.27f;
@@ -411,10 +467,15 @@ public final class RingPicker extends View {
         seg.arcTo(outer, START[i], 90f, true);        // 显式新起一条轮廓，避免从 (0,0) 连斜线
         seg.arcTo(inner, START[i] + 90f, -90f, false);
         seg.close();
-        fill.setColor(COLORS[i]);
-        shadow(hot);
-        cv.drawPath(seg, fill);
-        shadow(false);
+        Paint fp = hot ? fillHot : fill;
+        shadow(fp, hot);
+        cv.drawPath(seg, fp);
+        shadow(fp, false);
+        rim.setStrokeWidth(rOut * (hot ? 0.036f : 0.028f));
+        cv.drawPath(seg, rim);                        // 彩虹边: 颜色随角度渐变，四块拼起来是一整圈彩虹
+        float rg = rOut - rOut * 0.05f;               // 外缘内侧一小段高光弧
+        RectF go = new RectF(cx - rg, cy - rg, cx + rg, cy + rg);
+        cv.drawArc(go, START[i] + 14f, 36f, false, gloss);
 
         // 文字沿圆弧排: 上/右/左顺时针(字顶朝外)；下逆时针(字顶朝圆心，所以读起来是正的)
         String lb = labels[i];
@@ -441,18 +502,17 @@ public final class RingPicker extends View {
         cv.restore();
     }
 
+    /** 滚球也是一颗小泡泡: 深色半透明球心(白泡泡上才看得清) + 彩虹边 + 高光 + 会随滚动转的小点。 */
     private void drawBall(Canvas cv) {
         float r = rBall;
-        ballP.setColor(0xDD1E1B2B);
-        ballP.setShadowLayer(r * 0.55f, 0f, r * 0.28f, 0x99000000);
+        ballP.setStyle(Paint.Style.FILL);
+        ballP.setColor(0xBB2A2640);
+        ballP.setShadowLayer(r * 0.55f, 0f, r * 0.28f, 0x80000000);
         cv.drawCircle(bx, by, r, ballP);
         ballP.clearShadowLayer();
-        ballP.setStyle(Paint.Style.STROKE);
-        ballP.setStrokeWidth(r * 0.16f);
-        ballP.setColor(0xF2FFFFFF);
-        cv.drawCircle(bx, by, r * 0.92f, ballP);
-        ballP.setStyle(Paint.Style.FILL);
-        ballP.setColor(0x66FFFFFF);                           // 高光
+        rim.setStrokeWidth(r * 0.22f);
+        cv.drawCircle(bx, by, r * 0.90f, rim);
+        ballP.setColor(0x99FFFFFF);                           // 高光
         cv.drawCircle(bx - r * 0.32f, by - r * 0.36f, r * 0.26f, ballP);
         ballP.setColor(0xCCFFFFFF);                           // 球面上的小点: 随滚动转，看起来是在滚
         float a = (float) Math.toRadians(rollAngle);
@@ -519,35 +579,64 @@ public final class RingPicker extends View {
                 if (hover != rTo) hover = rTo;
                 invalidate();
                 rlog("球滚到位: 槽位" + rTo);
-                if (finishPending) onArrived();
             }
         }
         if (now - lastPoll >= POLL_MS) {
             lastPoll = now;
             pollCmd();
+            if (closed) return;
         }
-        if (done && !rolling && !finishPending && now - doneAt >= FLASH_MS) {
-            close("选定完成");
-            return;
+        if (now - lastHb >= HB_MS) {          // 心跳: 让守护进程知道圆环还活着(它据此取消 12 秒硬超时)
+            lastHb = now;
+            writeState(app.getFilesDir(), gen, 1);
         }
-        if (!done && !dragging && !rolling && now - lastAct >= IDLE_MS) {
-            close("无操作 " + IDLE_MS + "ms，设置不变");
+
+        // 反悔倒计时: 只有"手指没按着 且 方向键没按着"才走；一有操作立刻取消淡出
+        boolean active = dragging || keyHeld;
+        if (active) {
+            if (fadeStart != 0) {
+                fadeStart = 0;
+                fadeAlpha = 1f;
+                rlog("重新操作: 取消淡出，倒计时清零(不在选择中不倒计时)");
+                invalidate();
+            }
+        } else {
+            if (fadeStart == 0) {
+                fadeStart = now;
+                rlog("松手: 开始淡出 " + REGRET_MS + "ms，期间可以反悔重选 (当前已选=" + (pending < 0 ? "无" : "槽位" + pending) + ")");
+            }
+            float p = Math.min(1f, (now - fadeStart) / (float) REGRET_MS);
+            float na = 1f - p;
+            if (Math.abs(na - fadeAlpha) > 0.004f) {
+                fadeAlpha = na;
+                invalidate();
+            }
+            if (p >= 1f && !rolling) {
+                commit();
+            }
         }
     }
 
     private void pollCmd() {
-        if (gen == 0 || done) return;
-        long[] c = parseCmd(readFirstLine(new File(cmdPath)));
+        if (gen == 0) return;
+        File cf = new File(cmdPath);
+        long[] c = parseCmd(readFirstLine(cf));
         if (c == null || c[0] != gen) return;
         if (c[2] == 2) {
-            rlog("守护进程通知取消(按了其它键/返回键/鼠标关闭/超时)");
+            rlog("守护进程通知取消(按了其它键/返回键/鼠标关闭/超时)，本次选择作废");
             close("守护进程取消");
             return;
         }
-        if (c[2] == 1 && c[1] >= 0 && c[1] <= 4) {
-            lastAct = SystemClock.uptimeMillis();
-            rlog("收到方向键选择: 槽位" + c[1]);
-            finalizeTo((int) c[1], "方向键");
+        // 方向键还按着没: 守护进程自己死了的话 held 会停在 1，所以命令文件超过 60 秒没更新就不信它
+        boolean held = c[5] == 1 && System.currentTimeMillis() - cf.lastModified() < 60000L;
+        if (held != keyHeld) {
+            keyHeld = held;
+            rlog(held ? "方向键按下中(不倒计时)" : "方向键已松开");
+        }
+        if (c[4] != lastSeq && c[1] >= 0 && c[1] <= 4) {
+            lastSeq = c[4];
+            rlog("收到方向键选择#" + c[4] + ": 槽位" + c[1]);
+            selectTo((int) c[1], "方向键");
         }
     }
 
@@ -616,37 +705,32 @@ public final class RingPicker extends View {
 
     // ---------------------------------------------------------------- 选定
 
-    /** 选定一个槽位: 球滚过去，到位后长震、保存、停一会儿再收起。 */
-    private void finalizeTo(int slot, String src) {
-        if (done || finishPending) return;
-        finishPending = true;
-        dragging = false;
-        lastAct = SystemClock.uptimeMillis();
-        rlog("选定槽位" + slot + " (来源: " + src + ")");
+    /** 选一个槽位(手指抬起/方向键): 球滚过去，只记下"已选"，不保存、不震大的；淡完(反悔时间过去)才 commit()。 */
+    private void selectTo(int slot, String src) {
+        pending = slot;
+        rlog("选择槽位" + slot + " (来源: " + src + ")，还没保存，松手满 " + REGRET_MS + "ms 才算定");
         int from = rolling ? -1 : hover;
         if (!rolling) {
             tmp[0] = 0;
             anchorPoint(hover, tmp);
             if (Math.abs(tmp[0] - bx) > 1.5f || Math.abs(tmp[1] - by) > 1.5f) from = -1;   // 球不在凹槽锚点上(手指拖的): 直线滚过去
         }
-        if (!rolling && from == slot) {
-            onArrived();
-            return;
-        }
+        if (!rolling && from == slot) return;      // 球已经在那儿了
         startRoll(from, slot, src);
         rTo = slot;
     }
 
-    private void onArrived() {
-        finishPending = false;
-        done = true;
-        doneAt = SystemClock.uptimeMillis();
-        int slot = rTo;
-        hover = slot;
+    /** 淡到全透明 = 选择结束: 保存方向、大震动一下、收起。没选过就静静收起。 */
+    private void commit() {
+        if (closed) return;
+        if (pending < 0) {
+            close("无操作，设置不变");
+            return;
+        }
+        int slot = pending;
         sel = slot;
-        invalidate();
-        rlog("到位: 长震 " + DONE_MS + "ms，保存方向值=" + values[slot]);
-        buzz(DONE_MS, DONE_AMP, "选定");
+        hover = slot;
+        rlog("选择结束: 槽位" + slot + " 保存方向值=" + values[slot] + "，大震动 " + DONE_MS + "ms");
         try {
             FileOutputStream o = new FileOutputStream(rotPath);
             o.write(String.valueOf(values[slot]).getBytes());
@@ -656,23 +740,25 @@ public final class RingPicker extends View {
         } catch (Throwable t) {
             rlog("写方向设置失败: " + t);
         }
+        buzz(DONE_MS, DONE_AMP, "选择结束");
+        close("选定完成");
     }
 
     // ---------------------------------------------------------------- 触摸
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (done || finishPending) return true;
         float x = e.getX(), y = e.getY();
-        lastAct = SystemClock.uptimeMillis();
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
                 int s = slotAt(x, y);
                 downOutside = (s < 0);
-                rlog("触摸按下 (" + (int) x + "," + (int) y + ") 槽位=" + s);
+                rlog("触摸按下 (" + (int) x + "," + (int) y + ") 槽位=" + s + (fadeStart != 0 ? " (淡出期间重新选择)" : ""));
                 if (s >= 0) {
                     dragging = true;
                     rolling = false;
+                    fadeStart = 0;                 // 按下立刻恢复不透明、清零倒计时
+                    fadeAlpha = 1f;
                     followFinger(x, y);
                 }
                 break;
@@ -685,8 +771,8 @@ public final class RingPicker extends View {
                 rlog("触摸抬起 (" + (int) x + "," + (int) y + ") 槽位=" + s + " 按下在圆环外=" + downOutside);
                 if (dragging) {
                     dragging = false;
-                    if (s >= 0) finalizeTo(s, "手指");
-                    else startRoll(-1, sel, "抬在圆环外，球回原位");
+                    if (s >= 0) selectTo(s, "手指");
+                    else startRoll(-1, pending >= 0 ? pending : sel, "抬在圆环外，球回到上次选的位置");
                 } else if (downOutside && s < 0) {
                     close("点了圆环外面: 取消(设置不变)");
                 }
@@ -695,7 +781,7 @@ public final class RingPicker extends View {
             case MotionEvent.ACTION_CANCEL:
                 if (dragging) {
                     dragging = false;
-                    startRoll(-1, sel, "触摸被取消，球回原位");
+                    startRoll(-1, pending >= 0 ? pending : sel, "触摸被取消，球回到上次选的位置");
                 }
                 break;
             default:
