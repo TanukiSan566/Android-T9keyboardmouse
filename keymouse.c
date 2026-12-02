@@ -94,20 +94,30 @@
  * (用 NDK/bionic 编译时定义 KM_BIONIC 即可跳过本段) */
 #ifndef KM_BIONIC
 #include <sys/types.h>
+static void logmsg(const char *fmt, ...);
+static void km_exec_note(const char *kind, const char *cmd, int rc, long ms);   /* 日志一节里定义 */
+static long km_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
 static int km_system(const char *cmd) {
+    long t0 = km_mono_ms();
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) { km_exec_note("system(fork失败)", cmd, -1, 0); return -1; }
     if (pid == 0) {
         execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
     int st = 0;
     while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return -1; }
+    km_exec_note("system", cmd, WIFEXITED(st) ? WEXITSTATUS(st) : -2, km_mono_ms() - t0);
     return st;
 }
 static pid_t g_popen_pid = -1;       /* 本程序同一时刻只会有一个 popen */
 static FILE *km_popen(const char *cmd, const char *mode) {
     (void)mode;                      /* 只用到 "r" */
+    km_exec_note("popen", cmd, 0, 0);
     int fd[2];
     if (pipe(fd) != 0) return NULL;
     pid_t pid = fork();
@@ -297,23 +307,59 @@ static void logd_write(const char *msg) {
     if (send(fd, buf, o, MSG_DONTWAIT) < 0) { /* ignore */ }
 }
 
-/* 日志同步到内部存储: /sdcard/keymousedebug/<日期-时间>-keymouse.txt
- * 把 keymouse.log 里新增的内容(守护进程自己的行 + 红点助手/手电筒助手的 [dot]/[torch] 行)
- * 原样追加过去，用户不用再靠剪贴板，直接在文件管理器里拿文件。
- * 一次"总开关开启"(= 守护进程启动一次)记录成一个 txt，文件名是启动时刻，好分清是哪一次的事件；
- * 总开关关闭 = 守护进程退出 = 这个 txt 停止记录(退出前会补写最后一批)。
- * 持续记录，不用再点按钮；App 里的"Bug 日志记录"开关只是总闸: files/keymouse_debug 内容为 0 才不写，
- * 没有这个文件 = 开(默认开)。
- * 每个文件到 10MB 就清空重写；启动时顺手删掉 7 天前的旧文件。
- * [dot] 真实指针事件速率: 0 个 这种每 5 秒一行的空转刷屏行不写进文件，免得 10MB 被它占满。
- * 最多每 0.5 秒同步一次(主循环每秒也会主动调一次)，开销只是一次 stat + 读几百字节。 */
+/* 日志同步到内部存储: /sdcard/keymousedebug/<日期-时间>-keymouse[-段号].txt   (v77 全量记录版)
+ *
+ * 记什么: 不管有没有出错，运行中的一切事件都记。来源共 4 路，原样追加到同一组 txt:
+ *   keymouse.log          守护进程自己的行 + 红点/手电筒助手的 [dot]/[torch] 行 + App 的 [hit]/[ring] 行
+ *   keymouse_app.log      App 侧异常(行首加 "[app] ")
+ *   keymouse_launch.log   守护进程启动命令的输出(行首加 "[launch] ")
+ *   keymouse_boot.log     开机脚本的输出(行首加 "[boot] ")
+ * 后三路在守护进程启动时先补进各自最后 64KB 作为\"启动前背景\"，之后新增的实时跟进。
+ * 守护进程内部另外记: 每个按键事件([key])、每段指针移动([move])、执行的每条外部命令([exec])、
+ * 圆环选择的全过程([ring])、每分钟一行运行状态([状态])。
+ *
+ * 容量(所有日志加起来最多 DBG_MAX = 10MB):
+ *   - 一次\"总开关开启\"(= 守护进程启动一次)记成一组 txt，文件名是启动时刻；单个 txt 写到 DBG_SEG(1MB)就换下一段
+ *     (<启动时刻>-keymouse-2.txt ...)，所以删除是一段一段删的；
+ *   - 目录里 txt 合计一超过 10MB，就从最旧的(先比启动时刻，再比段号)整个删掉，直到回到 10MB 以内；
+ *     正在写的那一段不会被删。不再按\"7 天\"清理，也不再\"满了清空重写\"；
+ *   - 私有目录里的 keymouse.log 只是中转缓冲，同步完后超过 2MB 就清空；另外三个文件超过 1MB 同样清空。
+ * 防刷屏: 连续完全相同的行(不算时间戳)写满 3 行后不再逐行写，等内容变了/退出时补一行\"又重复了 N 次\"，信息不丢。
+ * App 里的\"Bug 日志记录\"开关只是总闸: files/keymouse_debug 内容为 0 才不写，没有这个文件 = 开(默认开)。
+ * 最多每 0.5 秒同步一次(主循环每秒也会主动调一次)，开销只是几次 stat + 读几百字节。 */
 #define DBG_DIR "/sdcard/keymousedebug"
-#define DBG_MAX (10L * 1024L * 1024L)
-static long g_mir_off = -1;
+#define DBG_MAX (10L * 1024L * 1024L)           /* 所有日志 txt 的总上限 */
+#define DBG_SEG (1L * 1024L * 1024L)            /* 单个 txt 分段大小 */
+#define LOG_PRIMARY_CAP (2L * 1024L * 1024L)    /* keymouse.log(中转缓冲): 同步完后超过这个就清空 */
+#define LOG_AUX_CAP (1L * 1024L * 1024L)        /* keymouse_app/launch/boot.log 同理 */
+#define LOG_AUX_BACKFILL (64L * 1024L)          /* 启动时补进多少\"启动前背景\" */
+#define DBG_FOLD_KEEP 3                         /* 连续相同行最多逐行写几行 */
+#define DBG_OUT_BUF 65536
+enum { MIR_PRIMARY = 0, MIR_APP, MIR_LAUNCH, MIR_BOOT, MIR_NSRC };
+struct mir_src { const char *file; const char *tag; long off; long cap; };
+static struct mir_src g_mir_src[MIR_NSRC] = {
+    { "keymouse.log",        "",          -1, LOG_PRIMARY_CAP },
+    { "keymouse_app.log",    "[app] ",    -1, LOG_AUX_CAP },
+    { "keymouse_launch.log", "[launch] ", -1, LOG_AUX_CAP },
+    { "keymouse_boot.log",   "[boot] ",   -1, LOG_AUX_CAP },
+};
 static long g_mir_last_ms = 0;
-static char g_mir_name[300] = "";      /* 本次启动对应的 txt 完整路径，第一次要写时才生成 */
+static char g_mir_name[300] = "";      /* 当前正在写的 txt 完整路径，第一次要写时才生成 */
 static char g_mir_stamp[32] = "";      /* 启动时刻 YYYYMMDD-HHMMSS，启动时定下，之后不变 */
-static bool g_mir_cleaned = false;
+static int  g_mir_seg = 1;             /* 当前段号 */
+static int  g_mir_fd = -1;             /* 一轮同步期间打开的 txt */
+static long g_mir_cur_sz = 0;          /* 当前段已写大小 */
+static long g_mir_est = -1;            /* 目录里 txt 合计大小的估算，-1=还没统计 */
+static long g_mir_resync_ms = 0;
+static bool g_mir_rotated = false;
+static char g_mir_out[DBG_OUT_BUF];
+static size_t g_mir_out_n = 0;
+/* 防刷屏状态 */
+static char   g_fold_key[256];
+static bool   g_fold_have = false;
+static long   g_fold_same = 0, g_fold_hidden = 0;
+static char   g_fold_ts[16] = "";
+static char   g_fold_head[72] = "";
 
 /* ---- 日志时间用手机设置的时区 ----
  * 守护进程是 su 起的，环境里没有 TZ，musl 的 localtime_r 一律当 UTC；而 App 进程(Java)写的 [hit] 行用的是
@@ -351,12 +397,23 @@ static void log_mirror_begin(void) {
              tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
 }
 
+static void mir_files_dir(char *out, size_t n) {
+    snprintf(out, n, "%s", g_cfg.logfile);
+    char *sl = strrchr(out, '/');
+    if (sl) *sl = '\0'; else out[0] = '\0';
+}
+
+static void mir_src_path(int i, char *out, size_t n) {
+    char d[260];
+    mir_files_dir(d, sizeof(d));
+    snprintf(out, n, "%s/%s", d, g_mir_src[i].file);
+}
+
 static bool log_mirror_flag_on(void) {
-    char fp[300] = "";
-    snprintf(fp, sizeof(fp), "%s", g_cfg.logfile);
-    char *sl = strrchr(fp, '/');
-    if (!sl) return true;
-    snprintf(sl + 1, sizeof(fp) - (size_t)(sl + 1 - fp), "keymouse_debug");
+    char d[260], fp[300];
+    mir_files_dir(d, sizeof(d));
+    if (!d[0]) return true;
+    snprintf(fp, sizeof(fp), "%s/keymouse_debug", d);
     FILE *ff = fopen(fp, "r");
     if (!ff) return true;                       /* 没有开关文件 = 默认开 */
     int ch = fgetc(ff);
@@ -364,100 +421,348 @@ static bool log_mirror_flag_on(void) {
     return ch != '0';
 }
 
-static bool log_mirror_skip_line(const char *ln, size_t len) {
-    static const char pat[] = "[dot] \xe7\x9c\x9f\xe5\xae\x9e\xe6\x8c\x87\xe9\x92\x88\xe4\xba\x8b\xe4\xbb\xb6\xe9\x80\x9f\xe7\x8e\x87: 0 \xe4\xb8\xaa/";
-    size_t pl = sizeof(pat) - 1;
-    return len >= pl && memcmp(ln, pat, pl) == 0;
+/* ---- 目录容量管理: 总量超 DBG_MAX 就从最旧的整个文件删起 ---- */
+struct mir_ent { char name[80]; long sz; int seg; };
+static struct mir_ent g_mir_ents[1024];
+
+/* 只认我们自己的文件名: YYYYMMDD-HHMMSS-keymouse.txt / ...-keymouse-N.txt */
+static bool mir_parse_name(const char *nm, int *seg) {
+    size_t l = strlen(nm);
+    if (l < 28) return false;
+    for (int i = 0; i < 15; i++) {
+        if (i == 8) { if (nm[i] != '-') return false; }
+        else if (nm[i] < '0' || nm[i] > '9') return false;
+    }
+    if (strncmp(nm + 15, "-keymouse", 9) != 0) return false;
+    const char *r = nm + 24;
+    if (strcmp(r, ".txt") == 0) { *seg = 1; return true; }
+    if (r[0] != '-' || r[1] < '0' || r[1] > '9') return false;
+    long v = 0;
+    const char *p = r + 1;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); if (v > 100000000L) return false; p++; }
+    if (strcmp(p, ".txt") != 0) return false;
+    *seg = (int)v;
+    return true;
+}
+
+/* 新旧顺序: 先按文件名开头的启动时刻，同一次启动内再按段号。
+ * 不能看修改时间: 秒级时间戳在一次大批量写入里常常相同，会把\"-10\"排到\"第1段\"前面，删错最新的。 */
+static int mir_ent_cmp(const void *a, const void *b) {
+    const struct mir_ent *x = (const struct mir_ent *)a, *y = (const struct mir_ent *)b;
+    int c = strncmp(x->name, y->name, 15);
+    if (c != 0) return c < 0 ? -1 : 1;
+    if (x->seg != y->seg) return x->seg < y->seg ? -1 : 1;
+    return 0;
+}
+
+static void mir_put(const char *p, size_t n);
+static void mir_enforce_cap(void) {
+    DIR *d = opendir(DBG_DIR);
+    if (!d) return;
+    int n = 0;
+    long total = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < 1024) {
+        int seg;
+        if (!mir_parse_name(de->d_name, &seg)) continue;
+        char fp[360];
+        snprintf(fp, sizeof(fp), DBG_DIR "/%s", de->d_name);
+        struct stat fs;
+        if (stat(fp, &fs) != 0 || !S_ISREG(fs.st_mode)) continue;
+        snprintf(g_mir_ents[n].name, sizeof(g_mir_ents[n].name), "%s", de->d_name);
+        g_mir_ents[n].sz = (long)fs.st_size;
+        g_mir_ents[n].seg = seg;
+        total += g_mir_ents[n].sz;
+        n++;
+    }
+    closedir(d);
+    g_mir_est = total;
+    if (total <= DBG_MAX) return;
+    qsort(g_mir_ents, (size_t)n, sizeof(g_mir_ents[0]), mir_ent_cmp);
+    const char *act = strrchr(g_mir_name, '/');
+    act = act ? act + 1 : g_mir_name;
+    long before = total;
+    int del = 0;
+    char first[80] = "", last[80] = "";
+    for (int i = 0; i < n && total > DBG_MAX; i++) {
+        if (strcmp(g_mir_ents[i].name, act) == 0) continue;
+        char fp[360];
+        snprintf(fp, sizeof(fp), DBG_DIR "/%s", g_mir_ents[i].name);
+        if (unlink(fp) == 0) {
+            total -= g_mir_ents[i].sz;
+            if (!del) snprintf(first, sizeof(first), "%s", g_mir_ents[i].name);
+            snprintf(last, sizeof(last), "%s", g_mir_ents[i].name);
+            del++;
+        }
+    }
+    g_mir_est = total;
+    if (del > 0) {
+        char note[400];
+        time_t t = time(NULL);
+        struct tm tmv;
+        km_localtime(t, &tmv);
+        int k = snprintf(note, sizeof(note),
+                         "[%02d:%02d:%02d] [日志] 所有日志合计超过 10MB，已按从旧到新删除 %d 个文件(%s ~ %s)，合计 %ldKB -> %ldKB\n",
+                         tmv.tm_hour, tmv.tm_min, tmv.tm_sec, del, first, last, before / 1024, total / 1024);
+        if (k > 0) mir_put(note, (size_t)k);
+    }
+}
+
+/* ---- 写出: 一轮同步里 g_mir_fd 一直开着；到 1MB 换下一段 ---- */
+static void mir_set_name(void) {
+    if (g_mir_seg <= 1) snprintf(g_mir_name, sizeof(g_mir_name), DBG_DIR "/%s-keymouse.txt", g_mir_stamp);
+    else snprintf(g_mir_name, sizeof(g_mir_name), DBG_DIR "/%s-keymouse-%d.txt", g_mir_stamp, g_mir_seg);
+}
+
+static bool mir_open_cur(void) {
+    if (g_mir_fd >= 0) { close(g_mir_fd); g_mir_fd = -1; }
+    if (!g_mir_name[0]) {
+        if (!g_mir_stamp[0]) log_mirror_begin();
+        mir_set_name();
+    }
+    g_mir_fd = open(g_mir_name, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (g_mir_fd < 0) return false;
+    fchmod(g_mir_fd, 0666);
+    struct stat os;
+    g_mir_cur_sz = fstat(g_mir_fd, &os) == 0 ? (long)os.st_size : 0;
+    return true;
+}
+
+static void mir_flush(void) {
+    if (g_mir_out_n == 0) return;
+    if (g_mir_fd >= 0 && g_mir_cur_sz >= DBG_SEG) {          /* 这一段满了: 换下一段 */
+        g_mir_seg++;
+        mir_set_name();
+        g_mir_rotated = true;
+        if (!mir_open_cur()) { g_mir_out_n = 0; return; }
+        char h[120];
+        time_t t = time(NULL);
+        struct tm tmv;
+        km_localtime(t, &tmv);
+        int k = snprintf(h, sizeof(h), "[%02d:%02d:%02d] [日志] 接上一段，本次启动第 %d 段\n",
+                         tmv.tm_hour, tmv.tm_min, tmv.tm_sec, g_mir_seg);
+        if (k > 0) { ssize_t w0 = write(g_mir_fd, h, (size_t)k); if (w0 > 0) { g_mir_cur_sz += w0; if (g_mir_est >= 0) g_mir_est += w0; } }
+    }
+    if (g_mir_fd >= 0) {
+        ssize_t w = write(g_mir_fd, g_mir_out, g_mir_out_n);
+        if (w > 0) { g_mir_cur_sz += w; if (g_mir_est >= 0) g_mir_est += w; }
+    }
+    g_mir_out_n = 0;
+}
+
+static void mir_put(const char *p, size_t n) {
+    while (n > 0) {
+        size_t room = sizeof(g_mir_out) - g_mir_out_n;
+        if (room == 0) { mir_flush(); room = sizeof(g_mir_out); }
+        size_t c = n < room ? n : room;
+        memcpy(g_mir_out + g_mir_out_n, p, c);
+        g_mir_out_n += c;
+        p += c;
+        n -= c;
+    }
+}
+
+/* ---- 防刷屏: 连续相同的行(不算时间戳)写满 DBG_FOLD_KEEP 行后只计数 ---- */
+static void mir_fold_summary(void) {
+    if (g_fold_hidden <= 0) return;
+    char b[300];
+    time_t t = time(NULL);
+    struct tm tmv;
+    km_localtime(t, &tmv);
+    int k = snprintf(b, sizeof(b), "[%02d:%02d:%02d] [日志] 上面那行(%s)又连续重复了 %ld 次，已折叠(最后一次 %s)\n",
+                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, g_fold_head, g_fold_hidden, g_fold_ts[0] ? g_fold_ts : "?");
+    if (k > 0) mir_put(b, (size_t)(k < (int)sizeof(b) ? k : (int)sizeof(b) - 1));
+    g_fold_hidden = 0;
+}
+
+static void mir_line(const char *tag, const char *ln, size_t len) {
+    const char *body = ln;
+    size_t blen = len;
+    char ts[16] = "";
+    if (len >= 11 && ln[0] == '[' && ln[3] == ':' && ln[6] == ':' && ln[9] == ']' && ln[10] == ' ') {
+        memcpy(ts, ln + 1, 8);
+        ts[8] = 0;
+        body = ln + 11;
+        blen = len - 11;
+    }
+    char key[256];
+    size_t tl = strlen(tag);
+    size_t kl = 0;
+    if (tl > 40) tl = 40;
+    memcpy(key, tag, tl);
+    kl = tl;
+    size_t bc = blen < sizeof(key) - 1 - kl ? blen : sizeof(key) - 1 - kl;
+    memcpy(key + kl, body, bc);
+    kl += bc;
+    key[kl] = 0;
+    if (g_fold_have && strcmp(key, g_fold_key) == 0) {
+        g_fold_same++;
+        if (g_fold_same > DBG_FOLD_KEEP) {
+            g_fold_hidden++;
+            snprintf(g_fold_ts, sizeof(g_fold_ts), "%s", ts);
+            return;
+        }
+    } else {
+        mir_fold_summary();
+        snprintf(g_fold_key, sizeof(g_fold_key), "%s", key);
+        g_fold_have = true;
+        g_fold_same = 1;
+        size_t hc = blen < sizeof(g_fold_head) - 1 ? blen : sizeof(g_fold_head) - 1;
+        memcpy(g_fold_head, body, hc);
+        g_fold_head[hc] = 0;
+        for (size_t i = 0; i < hc; i++) if (g_fold_head[i] == '"') g_fold_head[i] = '\'';
+    }
+    if (tl) mir_put(tag, tl);
+    mir_put(ln, len);
+    mir_put("\n", 1);
+}
+
+/* 启动时把后三路的最后一小段补进来当背景(对齐到行首) */
+static long mir_aux_start(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    long off = (long)st.st_size > LOG_AUX_BACKFILL ? (long)st.st_size - LOG_AUX_BACKFILL : 0;
+    if (off > 0) {
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            char b[4096];
+            if (lseek(fd, off, SEEK_SET) == off) {
+                ssize_t n = read(fd, b, sizeof(b));
+                for (ssize_t i = 0; i < n; i++) if (b[i] == '\n') { off += i + 1; break; }
+            }
+            close(fd);
+        }
+    }
+    return off;
+}
+
+/* 守护进程启动时调一次: 主日志只同步\"本次启动之后\"的行 */
+static void log_mirror_init(void) {
+    char p[320];
+    mir_src_path(MIR_PRIMARY, p, sizeof(p));
+    struct stat st;
+    g_mir_src[MIR_PRIMARY].off = stat(p, &st) == 0 ? (long)st.st_size : 0;
+    tz_refresh();                       /* 先取手机时区，日志文件名/时间戳都用本地时间 */
+    log_mirror_begin();                 /* 本次启动 = 一组新 txt，文件名用启动时刻 */
+}
+
+static void mir_trim(int i, const char *path, long cur_size) {
+    struct mir_src *s = &g_mir_src[i];
+    if (cur_size < s->cap) return;
+    if (s->off >= cur_size || cur_size > 4 * s->cap) {   /* 已同步完(或堆得太大了): 清空，写入方是追加模式，继续往后写 */
+        if (truncate(path, 0) == 0) s->off = 0;
+    }
 }
 
 static void log_mirror_run(bool force) {
-    if (!g_cfg.logfile[0] || g_mir_off < 0) return;
+    if (!g_cfg.logfile[0] || g_mir_src[MIR_PRIMARY].off < 0) return;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     long nm = (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
     if (!force && nm - g_mir_last_ms < 500) return;
     g_mir_last_ms = nm;
-    struct stat st;
-    if (stat(g_cfg.logfile, &st) != 0) return;
-    if (st.st_size < g_mir_off) g_mir_off = 0;               /* 原日志被清空/截断了，从头来 */
-    if (!log_mirror_flag_on()) { g_mir_off = (long)st.st_size; return; }   /* 关着时偏移也跟着走 */
-    if (st.st_size == g_mir_off) return;
-    time_t t = time(NULL);
-    mode_t om = umask(0);
-    mkdir(DBG_DIR, 0777);
-    chmod(DBG_DIR, 0777);
-    if (!g_mir_cleaned) {
-        g_mir_cleaned = true;
-        DIR *d = opendir(DBG_DIR);                           /* 启动后第一次写: 清掉 7 天前的旧文件 */
-        if (d) {
-            struct dirent *de;
-            while ((de = readdir(d)) != NULL) {
-                size_t l = strlen(de->d_name);
-                if (l < 4 || strcmp(de->d_name + l - 4, ".txt") != 0) continue;
-                char fp[300];
-                snprintf(fp, sizeof(fp), DBG_DIR "/%s", de->d_name);
-                struct stat fs;
-                if (stat(fp, &fs) == 0 && t - fs.st_mtime > 7 * 86400) unlink(fp);
-            }
-            closedir(d);
-        }
+    bool flag = log_mirror_flag_on();
+
+    /* 先看有没有新内容 */
+    struct stat sts[MIR_NSRC];
+    bool have[MIR_NSRC];
+    char paths[MIR_NSRC][320];
+    bool work = false;
+    for (int i = 0; i < MIR_NSRC; i++) {
+        mir_src_path(i, paths[i], sizeof(paths[i]));
+        have[i] = stat(paths[i], &sts[i]) == 0;
+        if (!have[i]) continue;
+        if (g_mir_src[i].off < 0) g_mir_src[i].off = mir_aux_start(paths[i]);
+        if (sts[i].st_size < g_mir_src[i].off) g_mir_src[i].off = 0;      /* 被清空/截断了，从头来 */
+        if (!flag) g_mir_src[i].off = (long)sts[i].st_size;               /* 关着时偏移也跟着走 */
+        if (sts[i].st_size > g_mir_src[i].off) work = true;
     }
-    if (!g_mir_name[0]) {
-        if (!g_mir_stamp[0]) log_mirror_begin();
-        snprintf(g_mir_name, sizeof(g_mir_name), DBG_DIR "/%s-keymouse.txt", g_mir_stamp);
-    }
-    int ofd = open(g_mir_name, O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (ofd >= 0) {
-        struct stat os;
-        if (fstat(ofd, &os) == 0 && os.st_size >= DBG_MAX) {   /* 满 10MB: 清空重来 */
-            close(ofd);
-            ofd = open(g_mir_name, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0666);
-            if (ofd >= 0) {
-                const char *note = "[日志超过 10MB，已自动清空]\n";
-                ssize_t w0 = write(ofd, note, strlen(note));
-                (void)w0;
-            }
-        }
-    }
-    if (ofd >= 0) {
-        fchmod(ofd, 0666);
-        int ifd = open(g_cfg.logfile, O_RDONLY);
-        if (ifd >= 0) {
+    if (force && g_fold_hidden > 0) work = true;
+    if (work && flag) {
+        time_t t = time(NULL);
+        mode_t om = umask(0);
+        mkdir(DBG_DIR, 0777);
+        chmod(DBG_DIR, 0777);
+        g_mir_rotated = false;
+        if (mir_open_cur()) {
             static char buf[262144 + 8];
-            long left = st.st_size - g_mir_off;
-            if (left > 262144) { g_mir_off = st.st_size - 262144; left = 262144; }  /* 一次最多补 256KB */
-            if (lseek(ifd, g_mir_off, SEEK_SET) == g_mir_off) {
-                ssize_t n = read(ifd, buf, (size_t)left);
-                if (n > 0) {
-                    size_t usable = (size_t)n;
-                    if (!force) {                            /* 只写到最后一个换行，半行留给下一轮 */
-                        while (usable > 0 && buf[usable - 1] != '\n') usable--;
-                        if (usable == 0 && n >= 4096) usable = (size_t)n;   /* 超长行就硬写，别卡住 */
-                    }
-                    size_t i = 0;
-                    while (i < usable) {                    /* 逐行过滤刷屏行后写出 */
-                        size_t j = i;
-                        while (j < usable && buf[j] != '\n') j++;
-                        size_t len = j - i;
-                        bool has_nl = (j < usable);
-                        if (!log_mirror_skip_line(buf + i, len)) {
-                            ssize_t w = write(ofd, buf + i, len + (has_nl ? 1 : 0));
-                            (void)w;
+            for (int i = 0; i < MIR_NSRC; i++) {
+                if (!have[i] || sts[i].st_size <= g_mir_src[i].off) continue;
+                int ifd = open(paths[i], O_RDONLY);
+                if (ifd < 0) continue;
+                long left = (long)sts[i].st_size - g_mir_src[i].off;
+                if (left > 262144) { g_mir_src[i].off = (long)sts[i].st_size - 262144; left = 262144; }  /* 一次最多补 256KB */
+                if (lseek(ifd, g_mir_src[i].off, SEEK_SET) == g_mir_src[i].off) {
+                    ssize_t n = read(ifd, buf, (size_t)left);
+                    if (n > 0) {
+                        size_t usable = (size_t)n;
+                        if (!force) {                         /* 只写到最后一个换行，半行留给下一轮 */
+                            while (usable > 0 && buf[usable - 1] != '\n') usable--;
+                            if (usable == 0 && n >= 4096) usable = (size_t)n;   /* 超长行就硬写，别卡住 */
                         }
-                        i = has_nl ? j + 1 : j;
+                        size_t k = 0;
+                        while (k < usable) {
+                            size_t j = k;
+                            while (j < usable && buf[j] != '\n') j++;
+                            bool has_nl = (j < usable);
+                            size_t len = j - k;
+                            if (len > 0 && buf[k + len - 1] == '\r') len--;
+                            mir_line(g_mir_src[i].tag, buf + k, len);
+                            k = has_nl ? j + 1 : j;
+                        }
+                        g_mir_src[i].off += (long)usable;
                     }
-                    g_mir_off += (long)usable;
                 }
+                close(ifd);
             }
-            close(ifd);
+            if (force) mir_fold_summary();
+            mir_flush();
+            if (g_mir_est < 0 || g_mir_est > DBG_MAX || g_mir_rotated || nm >= g_mir_resync_ms) {
+                mir_enforce_cap();               /* 超了就删最旧的；顺便重新统计 */
+                g_mir_resync_ms = nm + 60000L;
+                mir_flush();                      /* 把\"已删除…\"的说明补进当前段 */
+                if (g_mir_est >= 0 && g_mir_est > DBG_MAX) mir_enforce_cap();
+            }
+            close(g_mir_fd);
+            g_mir_fd = -1;
         }
-        close(ofd);
+        umask(om);
+        (void)t;
     }
-    umask(om);
+    /* 中转缓冲/私有日志: 同步完后太大就清空(不管开关开着没开着) */
+    for (int i = 0; i < MIR_NSRC; i++) {
+        if (!have[i]) continue;
+        struct stat now_st;
+        if (stat(paths[i], &now_st) == 0) mir_trim(i, paths[i], (long)now_st.st_size);
+    }
 }
 
 static void log_mirror_poll(void) { log_mirror_run(false); }
 static void log_mirror_flush(void) { log_mirror_run(true); }
+
+/* 外部命令记录: 同一条命令 60 秒内只逐条记一次(带次数)，失败(rc!=0)的每次都记 */
+static struct { unsigned h; long last_ms; long hidden; } g_exec_tab[64];
+static void km_exec_note(const char *kind, const char *cmd, int rc, long ms) {
+    unsigned h = 5381;
+    for (const char *p = cmd; *p; p++) h = h * 33u + (unsigned char)*p;
+    if (h == 0) h = 1;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    long nm = (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L + 1;
+    int slot = (int)(h % 64u);
+    long hid = 0;
+    if (g_exec_tab[slot].h == h) {
+        if (rc == 0 && nm - g_exec_tab[slot].last_ms < 60000L) { g_exec_tab[slot].hidden++; return; }
+        hid = g_exec_tab[slot].hidden;
+    }
+    g_exec_tab[slot].h = h;
+    g_exec_tab[slot].last_ms = nm;
+    g_exec_tab[slot].hidden = 0;
+    if (hid > 0)
+        logmsg("[exec] %s: %.220s (rc=%d %ldms; 上次记录后又执行了 %ld 次未逐条记录)", kind, cmd, rc, ms, hid);
+    else
+        logmsg("[exec] %s: %.220s (rc=%d %ldms)", kind, cmd, rc, ms);
+}
 
 static void logmsg(const char *fmt, ...) {
     char line[1000];
@@ -607,6 +912,11 @@ static int g_touch_track_id = 0;
 static int g_panel_w = 480, g_panel_h = 320; /* 触摸屏面板原始分辨率，出错时的默认值 */
 static int g_cur_x, g_cur_y;                  /* 软件跟踪的虚拟光标位置 (仅 swipe 模式使用) */
 static bool g_dot_hidden = false;   /* 用户选择不显示红点(只用系统指针本身) */
+static bool g_ring_active = false;  /* 屏幕方向圆环选择期间: 光标隐藏、方向键直选(见"屏幕方向圆环选择"一节) */
+static void ring_begin(void);
+static void ring_end(const char *why, bool tell_app);
+static void ring_poll(long tnow, int *timeout_ms);
+static bool ring_key(const struct input_event *ev);
 static int  g_ptrcolor = 0;         /* 1=鼠标模式开着时把系统指针改成粉色(实验功能) */
 static bool g_ptr_changed = false;
 static char g_flags_path[300] = "", g_ptr_orig_path[300] = "";
@@ -955,6 +1265,7 @@ static void pos_open(void) {
 
 static void pos_publish(bool visible) {
     if (g_pos_fd < 0) return;
+    if (g_ring_active) visible = false;   /* 圆环选择期间不显示光标，选完才显示 */
     char buf[64];
     /* 第 6 个字段 = 中间键按压状态(0 没按 / 1 按着 / 2 按着并拖动)，App 据此给光标/红点做缩小/放大动画。
      * 第 7 个字段 = 是否画红点(1 画 / 0 不画)。以前"不显示红点"是直接把第 1 个字段写 0，
@@ -1330,7 +1641,8 @@ static void enable_mouse_mode(bool notify) {
     km_reset_keys();
     dot_helper_ensure();               /* root 红点/真实指针助手(被杀了会自动拉起) */
     ptr_sync(true);
-    pos_publish(true);                 /* 红点: 开启鼠标模式就显示 */
+    if (notify) ring_begin();          /* 手动开启: 先备好圆环命令文件、藏起光标，再通知 App 弹圆环 */
+    pos_publish(true);                 /* 红点: 开启鼠标模式就显示(圆环期间 pos_publish 会自动写成隐藏) */
     /* notify_app() 现在走独立的弹窗文件机制(见其注释)，不再顺带启动红点，
      * 所以这里要显式地单独调用 notify_dot()。 */
     ptr_color_apply(true);
@@ -1366,6 +1678,7 @@ static void disable_mouse_mode(bool notify) {
     if (g_cfg.force_soft_kbd_when_off) set_show_ime_with_hard_keyboard(true);
     g_press_state = 0;
     km_reset_keys();                   /* 抓取状态切换: 按键按下表清零，免得漏掉的松开沿让组合键卡住 */
+    ring_end("鼠标模式关闭/暂停", true);
     pos_publish(false);                /* 红点: 关闭/暂停鼠标模式就收起 */
     /* 同上: notify_app() 不再顺带停红点，这里要显式单独调用 notify_dot()。 */
     ptr_color_apply(false);
@@ -4100,6 +4413,181 @@ static void on_cmd_signal(int sig) {
     errno = saved;
 }
 
+/* ------------------------------------------------------------------ */
+/* 屏幕方向圆环选择 (v77)                                              */
+/* ------------------------------------------------------------------ */
+/* 鼠标模式由用户手动开启(F1/App 总开关)时，App 会弹一个圆环(见 ring_src/RingPicker.java):
+ * 中心 = 自动，外环四块 = 四个方向，圆环里有一颗滚球，手指一划/按方向键球就滚过去，
+ * 滚进新区域轻震一下，选定后长震一下。守护进程在这期间做三件事:
+ *   1. 把鼠标光标藏起来(keymouse_pos 第 1 字段写 0)，圆环收起后才显示；
+ *   2. 接管方向键: 上/右/下/左 = 圆环上对应位置，中间键 = 自动(圆环中心)；
+ *      圆环按屏幕方向排布，上永远是\"当前方向族的正位置\"，下是它的倒置:
+ *        竖屏: 上=竖屏正 下=竖屏倒 右=横屏倒 左=横屏正
+ *        横屏: 上=横屏正 下=横屏倒 右=竖屏正 左=竖屏倒
+ *      返回键 = 取消(被吞掉，不会传给前台应用)；其它任何键 = 取消圆环，这个键照常处理；
+ *      方向键/中间键在这期间不移动指针、不点击；
+ *   3. 和 App 用两个文件对话(都在 App 私有 files 目录):
+ *      守护进程 -> App: keymouse_ring_cmd  固定宽度 \"<gen> <pos> <fin> <rot>\\n\"(pwrite 覆盖写，App 读不到半截)
+ *          gen=本次圆环编号(开始时刻的墙上时间 ms)  pos=0 自动 1 上 2 右 3 下 4 左 -1 还没选
+ *          fin=0 还没选定 1 已选定(App 滚球到位后长震并保存) 2 取消(App 直接收起)
+ *          rot=当前屏幕方向 0~3(助手给的 Display.getRotation，减去 rotate_base)，-1 未知(App 自己取)
+ *      App -> 守护进程: keymouse_ring_state \"<gen> <1|0>\\n\"  1=圆环已显示 0=已收起(或没能显示)
+ *      方向设置本身仍由 App 写进 keymouse_manual_rot.cfg，守护进程读法不变。
+ * 兜底: App 4 秒内没有回执(没弹出)就结束圆环、把光标还回来；无论如何 12 秒封顶。
+ * 全过程都写 [ring] 行。 */
+#define RING_WAIT_APP_MS 4000
+#define RING_MAX_MS      12000
+#define RING_POLL_MS     40
+static long g_ring_gen = 0;
+static long g_ring_begin_ms = 0;
+static bool g_ring_seen = false;       /* App 已回执\"圆环已显示\" */
+static int  g_ring_pos = -1;
+static int  g_ring_fin = 0;
+static int  g_ring_rot = -1;
+static unsigned g_ring_swallow = 0;    /* 被圆环吞掉按下的键(位)，它们的松开/连发也要吞 */
+static int  g_ring_fd = -1;
+static char g_ring_cmd_path[300] = "", g_ring_state_path[300] = "";
+
+static int ring_key_bit(int code) {
+    switch (code) {
+        case KC_UP:      return 1;
+        case KC_DOWN:    return 2;
+        case KC_LEFT:    return 4;
+        case KC_RIGHT:   return 8;
+        case KC_CONFIRM: return 16;
+        default:         return 0;
+    }
+}
+
+static int ring_slot_of_key(int code) {     /* 圆环位置: 0 中心 1 上 2 右 3 下 4 左 */
+    switch (code) {
+        case KC_UP:    return 1;
+        case KC_RIGHT: return 2;
+        case KC_DOWN:  return 3;
+        case KC_LEFT:  return 4;
+        default:       return 0;
+    }
+}
+
+static void ring_write_cmd(void) {
+    if (!g_ring_cmd_path[0]) return;
+    if (g_ring_fd < 0) {
+        g_ring_fd = open(g_ring_cmd_path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+        if (g_ring_fd < 0) { logmsg("[ring] 无法创建命令文件 %s: %s", g_ring_cmd_path, strerror(errno)); return; }
+        fchmod(g_ring_fd, 0666);              /* umask(027) 会把它变成 0640，App 读不了 */
+    }
+    char buf[48];
+    int n = snprintf(buf, sizeof(buf), "%014ld %2d %d %2d\n", g_ring_gen, g_ring_pos, g_ring_fin, g_ring_rot);
+    if (n > 0) { ssize_t r = pwrite(g_ring_fd, buf, (size_t)n, 0); (void)r; }
+}
+
+static void ring_begin(void) {
+    if (g_ring_active) ring_end("重新开始", false);
+    char dir[256];
+    files_dir_of(dir, sizeof(dir));
+    if (!dir[0]) return;
+    snprintf(g_ring_cmd_path, sizeof(g_ring_cmd_path), "%s/keymouse_ring_cmd", dir);
+    snprintf(g_ring_state_path, sizeof(g_ring_state_path), "%s/keymouse_ring_state", dir);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    long gen = (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+    if (gen <= g_ring_gen) gen = g_ring_gen + 1;     /* 编号必须单调增加，App 靠它区分是不是同一次圆环 */
+    g_ring_gen = gen;
+    g_ring_begin_ms = now_ms();
+    g_ring_seen = false;
+    g_ring_pos = -1;
+    g_ring_fin = 0;
+    g_ring_swallow = 0;
+    int hr = helper_rotation();
+    g_ring_rot = hr >= 0 ? ((hr - effective_rotate_base()) % 4 + 4) % 4 : g_rotation;
+    unlink(g_ring_state_path);
+    g_ring_active = true;
+    ring_write_cmd();
+    logmsg("[ring] 圆环选择开始 gen=%ld 当前屏幕方向=%d (助手=%d 守护进程=%d 手动覆盖=%d)，光标已隐藏，方向键直选(上/右/下/左=圆环位置 中间键=自动)",
+           g_ring_gen, g_ring_rot, hr, g_rotation, g_manual_rotation);
+}
+
+static void ring_end(const char *why, bool tell_app) {
+    if (!g_ring_active) return;
+    g_ring_active = false;
+    if (tell_app && g_ring_fin == 0) { g_ring_fin = 2; ring_write_cmd(); }   /* 让 App 把圆环直接收起 */
+    logmsg("[ring] 圆环选择结束: %s (位置=%d fin=%d 用时=%ldms App已显示=%s)", why, g_ring_pos, g_ring_fin,
+           now_ms() - g_ring_begin_ms, g_ring_seen ? "是" : "否");
+    pos_publish(g_enabled);                  /* 圆环收起: 光标显示出来 */
+}
+
+static void ring_select(int slot, int code) {
+    g_ring_pos = slot;
+    g_ring_fin = 1;
+    ring_write_cmd();
+    logmsg("[ring] 方向键选择: 键码=%d -> 圆环位置=%d(%s)，通知 App 滚球并保存", code, slot,
+           slot == 0 ? "中心=自动" : slot == 1 ? "上" : slot == 2 ? "右" : slot == 3 ? "下" : "左");
+}
+
+/* 返回 true = 这个事件被圆环吞掉(调用者不要再处理) */
+static bool ring_key(const struct input_event *ev) {
+    if (ev->type != EV_KEY) return false;
+    int code = ev->code;
+    unsigned bit = (unsigned)ring_key_bit(code);
+    unsigned swbit = bit ? bit : (code == KEY_BACK ? 32u : 0u);
+    bool dn = (ev->value == 1), upv = (ev->value == 0);
+    if (!g_ring_active) {
+        if (swbit && (g_ring_swallow & swbit)) {          /* 圆环收起后，之前被吞的键的松开/连发也吞掉 */
+            if (dn) { g_ring_swallow &= ~swbit; return false; }
+            if (upv) g_ring_swallow &= ~swbit;
+            return true;
+        }
+        return false;
+    }
+    if (bit) {
+        if (dn) {
+            g_ring_swallow |= swbit;
+            if (g_ring_fin == 0) ring_select(ring_slot_of_key(code), code);
+            else logmsg("[ring] 已选定，忽略键码=%d", code);
+        } else if (upv) {
+            g_ring_swallow &= ~swbit;
+        }
+        return true;
+    }
+    if (code == KEY_BACK) {
+        if (dn) { g_ring_swallow |= 32u; ring_end("按了返回键: 取消(设置不变)", true); }
+        else if (upv) g_ring_swallow &= ~32u;
+        return true;
+    }
+    if (dn) {
+        char why[80];
+        snprintf(why, sizeof(why), "按了其它键(键码=%d): 取消圆环，这个键照常处理", code);
+        ring_end(why, true);
+    }
+    return false;
+}
+
+static void ring_poll(long tnow, int *timeout_ms) {
+    if (!g_ring_active) return;
+    long age = tnow - g_ring_begin_ms;
+    if (g_ring_state_path[0]) {
+        FILE *f = fopen(g_ring_state_path, "r");
+        if (f) {
+            long gen = 0;
+            int st = -1;
+            int ok = fscanf(f, "%ld %d", &gen, &st);
+            fclose(f);
+            if (ok == 2 && gen == g_ring_gen) {
+                if (st == 1 && !g_ring_seen) {
+                    g_ring_seen = true;
+                    logmsg("[ring] App 已显示圆环 (距开始 %ldms)", age);
+                } else if (st == 0) {
+                    ring_end(g_ring_seen ? "App 已收起圆环" : "App 没能显示圆环(已退回旧提示)", false);
+                    return;
+                }
+            }
+        }
+    }
+    if (!g_ring_seen && age > RING_WAIT_APP_MS) { ring_end("等了太久 App 没有弹出圆环", true); return; }
+    if (age > RING_MAX_MS) { ring_end("圆环超时(守护进程兜底)", true); return; }
+    if (*timeout_ms < 0 || *timeout_ms > RING_POLL_MS) *timeout_ms = RING_POLL_MS;
+}
+
 static void process_command(void) {
     char buf[32] = "";
     if (g_cmd_path[0]) {
@@ -4513,6 +5001,8 @@ static void handle_key_event_clean(struct input_event *ev, bool from_kbd_fd) {
 
     if (!g_enabled) return; /* 未开启鼠标模式时，其余按键不处理（正常不会收到，因为未 grab） */
 
+    if (ring_key(ev)) return;   /* 圆环选择期间: 方向键/中间键直选，返回键取消，被吞掉的键的松开也吞掉 */
+
     switch (ev->code) {
         case KC_UP:    if (down) held_up = true;    else if (up) held_up = false;    break;
         case KC_DOWN:  if (down) held_down = true;  else if (up) held_down = false;  break;
@@ -4676,9 +5166,49 @@ static void chord_poll(long tnow, int *timeout_ms) {
     }
 }
 
+/* ---- 全量记录: 每个按键事件 ----
+ * 鼠标模式开着时按键是命令(移动/滚动/捏合...)，键码全记；鼠标关着时(只剩全局防抖在转发)键盘多半在打字，
+ * 数字/字母/空格这类"文字键"只记"文字键"不记是哪个键，免得密码之类被写进 /sdcard。
+ * 想完全不记按键: 在 files 目录建空文件 keymouse_nokeylog。 */
+static bool key_is_text(int c) {
+    return (c >= 2 && c <= 11) || (c >= 16 && c <= 25) || (c >= 30 && c <= 38) || (c >= 44 && c <= 50) ||
+           c == 55 || c == 57 || (c >= 71 && c <= 73) || (c >= 75 && c <= 77) || (c >= 79 && c <= 83) ||
+           c == 0x20a || c == 0x20b;
+}
+
+static bool keylog_off(void) {
+    static long checked_at = 0;
+    static bool off = false;
+    long t = now_ms();
+    if (checked_at == 0 || t - checked_at > 3000) {
+        checked_at = t;
+        off = false;
+        if (g_cfg.logfile[0]) {
+            char path[320];
+            snprintf(path, sizeof(path), "%s", g_cfg.logfile);
+            char *sl = strrchr(path, '/');
+            if (sl) { snprintf(sl + 1, sizeof(path) - (size_t)(sl + 1 - path), "keymouse_nokeylog"); off = (access(path, F_OK) == 0); }
+        }
+    }
+    return off;
+}
+
+static void key_event_log(const struct input_event *ev, bool from_kbd_fd) {
+    if (ev->type != EV_KEY || ev->value == 2 || !g_cfg.logfile[0] || keylog_off()) return;
+    char nm[40];
+    if (!g_enabled && key_is_text(ev->code)) snprintf(nm, sizeof(nm), "<文字键,已隐藏>");
+    else key_display_name(ev->code, nm, sizeof(nm));
+    bool hide = (!g_enabled && key_is_text(ev->code));
+    if (hide) logmsg("[key] %s %s 来自=%s 鼠标=%s 圆环=%s", nm, ev->value ? "按下" : "松开",
+                     from_kbd_fd ? "主键盘" : "功能键设备", g_enabled ? "开" : "关", g_ring_active ? "选择中" : "无");
+    else logmsg("[key] %s(键码%d) %s 来自=%s 鼠标=%s 圆环=%s", nm, ev->code, ev->value ? "按下" : "松开",
+                from_kbd_fd ? "主键盘" : "功能键设备", g_enabled ? "开" : "关", g_ring_active ? "选择中" : "无");
+}
+
 static void handle_key_event(struct input_event *ev, bool from_kbd_fd) {
     if (ev->type != EV_KEY) return;
     int code = ev->code;
+    key_event_log(ev, from_kbd_fd);
     chord_track(ev, from_kbd_fd);
     if (learn_capture(ev, from_kbd_fd)) return;
     /* 音量+/音量-: 不进防抖、不进映射、不进鼠标功能，主键盘上被我们抓取时立即原样转发给系统，
@@ -4754,6 +5284,7 @@ static void deb_update_global(long tnow, int *timeout_ms) {
     }
 }
 
+static long g_mv_ticks = 0, g_mv_sdx = 0, g_mv_sdy = 0, g_mv_t0 = 0;
 static void do_move_tick(void) {
     int dx = 0, dy = 0;
     if (held_up)    dy -= g_cfg.move_step;
@@ -4769,6 +5300,7 @@ static void do_move_tick(void) {
                    g_rotation, g_cfg.rotate_sign, dx, dy, rdx, rdy);
             s_last_logged_rotation = g_rotation;
         }
+        g_mv_ticks++; g_mv_sdx += rdx; g_mv_sdy += rdy;
         mouse_move(rdx, rdy);
     }
 }
@@ -5103,9 +5635,7 @@ int main(int argc, char **argv) {
     if (g_cfg.logfile[0]) {
         g_log = fopen(g_cfg.logfile, "a");
         if (g_log) {
-            { struct stat ms0; g_mir_off = stat(g_cfg.logfile, &ms0) == 0 ? (long)ms0.st_size : 0; }   /* 只同步本次启动之后的日志 */
-            tz_refresh();                                         /* 先取手机时区，日志文件名/时间戳都用本地时间 */
-            log_mirror_begin();                                   /* 本次启动 = 一个新 txt，文件名用启动时刻 */
+            log_mirror_init();                                    /* 手机时区 + 本次启动的文件名；主日志只同步启动之后的行 */
             /* 守护进程以 root 身份运行(su 启动)，daemonize() 里设置的
              * umask(027) 会让这里新建的日志文件变成 root:root 0640 之类
              * 的权限——App 自身进程不是 root，也不在这个文件的属组里，
@@ -5326,6 +5856,18 @@ int main(int argc, char **argv) {
             if (timeout < 0 || timeout > 500) timeout = 500;   /* 每 0.5 秒醒一次: 解冻 App 进程，另每 3 秒检查助手/保活服务 */
         }
 
+        {   /* 指针移动: 每一段(按住方向键到松开)记开始/结束各一行 */
+            static bool s_mv_prev = false;
+            if (any_move && !s_mv_prev) {
+                g_mv_ticks = 0; g_mv_sdx = g_mv_sdy = 0; g_mv_t0 = tnow;
+                logmsg("[move] 开始 位置=(%d,%d) 上=%d 下=%d 左=%d 右=%d 旋转=%d", g_cur_x, g_cur_y,
+                       held_up, held_down, held_left, held_right, g_rotation);
+            } else if (!any_move && s_mv_prev) {
+                logmsg("[move] 结束 %ld 次移动 输出合计(dx=%ld,dy=%ld) 用时%ldms 位置=(%d,%d)", g_mv_ticks, g_mv_sdx, g_mv_sdy,
+                       tnow - g_mv_t0, g_cur_x, g_cur_y);
+            }
+            s_mv_prev = any_move;
+        }
         if (any_move) {
             if (next_move_due <= tnow) { do_move_tick(); next_move_due = tnow + g_cfg.move_interval_ms; }
             int t = (int)(next_move_due - tnow);
@@ -5372,6 +5914,7 @@ int main(int argc, char **argv) {
 
         deb_poll(tnow, &timeout);
         chord_poll(tnow, &timeout);
+        ring_poll(tnow, &timeout);
         deb_update_global(tnow, &timeout);
         {
             static long s_deb_log_at = 0, s_deb_last = 0;
@@ -5388,6 +5931,17 @@ int main(int argc, char **argv) {
             long old_tz = g_tz_off;
             tz_refresh();
             if (g_tz_off != old_tz) logmsg("日志时区变化: UTC%+ld:%02ld", g_tz_off / 3600, (g_tz_off < 0 ? -g_tz_off : g_tz_off) % 3600 / 60);
+        }
+        {   /* 每分钟一行运行状态(相同时会被自动折叠) */
+            static long s_status_next = 0;
+            if (g_cfg.logfile[0] && tnow >= s_status_next) {
+                s_status_next = tnow + 60000L;
+                logmsg("[状态] 鼠标=%s 圆环=%s 旋转=%d(手动覆盖=%d) 光标=(%d,%d) 面板=%dx%d 全局防抖=%s 输入法暂停=%s 桌面暂停=%s 锁屏暂停=%s 日志合计估算=%ldKB",
+                       g_enabled ? "开" : "关", g_ring_active ? "选择中" : "无", g_rotation, g_manual_rotation,
+                       g_cur_x, g_cur_y, g_panel_w, g_panel_h, g_deb_global_active ? "运行" : "停",
+                       g_auto_ime_suspended ? "是" : "否", g_auto_home_suspended ? "是" : "否",
+                       g_auto_lock_suspended ? "是" : "否", g_mir_est < 0 ? -1L : g_mir_est / 1024);
+            }
         }
         log_mirror_poll();
         if (g_cfg.logfile[0] && (timeout < 0 || timeout > 1000)) timeout = 1000;

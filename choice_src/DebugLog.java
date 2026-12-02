@@ -15,7 +15,7 @@ import java.io.FileOutputStream;
 /**
  * "Bug 日志记录"开关(主界面最下面的按钮，取代原来的"复制诊断日志")。
  * 开关状态存在 files/keymouse_debug (1/0，没有文件=关)，守护进程每 0.5 秒看一眼:
- * 开着就把日志同步到 /sdcard/keymousedebug/<日期>-keymouse.txt，关着就不写。
+ * 开着就把全部日志同步到 /sdcard/keymousedebug/<日期>-keymouse[-段号].txt(合计超 10MB 从最旧的开始删)，关着就不写。
  */
 final class DebugLog {
     private DebugLog() {
@@ -58,10 +58,10 @@ final class DebugLog {
 
     static String hint(Context c) {
         return isOn(c)
-                ? KmCfg.L(c, "Recording to /sdcard/keymousedebug/ (cleared at 10 MB)",
-                        "Запись в /sdcard/keymousedebug/ (очистка при 10 МБ)",
-                        "/sdcard/keymousedebug/ に記録中(10MBで自動クリア)",
-                        "日志记录到 /sdcard/keymousedebug/（满 10MB 自动清空）")
+                ? KmCfg.L(c, "Recording to /sdcard/keymousedebug/ (all logs; oldest deleted when total exceeds 10 MB)",
+                        "Запись в /sdcard/keymousedebug/ (все логи; старые удаляются при превышении 10 МБ)",
+                        "/sdcard/keymousedebug/ に記録中(全ログ・合計10MB超で古い順に削除)",
+                        "日志记录到 /sdcard/keymousedebug/（记录全部日志，合计超 10MB 从最旧的开始删除）")
                 : KmCfg.L(c, "Bug log recording stopped", "Запись лога остановлена",
                         "バグログ記録を停止しました", "已停止记录 Bug 日志");
     }
@@ -101,10 +101,10 @@ final class DebugLog {
         TextView h = new TextView(a);
         h.setTextSize(12f);
         h.setAlpha(0.7f);
-        h.setText(KmCfg.L(a, "Recorded continuously to /sdcard/keymousedebug/ - one txt per master-switch start, stops when it is turned off",
-                "Запись в /sdcard/keymousedebug/ - один txt на каждое включение, останавливается при выключении",
-                "/sdcard/keymousedebug/ に常時記録 - メインスイッチ開始ごとに1つのtxt、オフで停止",
-                "持续记录到 /sdcard/keymousedebug/，总开关每开启一次生成一个 txt，关闭总开关后停止"));
+        h.setText(KmCfg.L(a, "Recorded continuously to /sdcard/keymousedebug/ - all kinds of logs, one group of txt per master-switch start; when the total exceeds 10 MB the oldest files are deleted",
+                "Запись в /sdcard/keymousedebug/ - все виды логов, группа txt на каждое включение; при превышении 10 МБ удаляются самые старые файлы",
+                "/sdcard/keymousedebug/ に常時記録 - すべての種類のログ、メインスイッチ開始ごとにtxtのグループ、合計10MB超で古いファイルから削除",
+                "持续记录全部日志到 /sdcard/keymousedebug/，总开关每开启一次生成一组 txt，合计超过 10MB 时从最旧的文件开始删除"));
         box.addView(h);
         return box;
     }

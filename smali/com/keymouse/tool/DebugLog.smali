@@ -125,13 +125,13 @@
     invoke-virtual {v1, v2}, Landroid/widget/TextView;->setAlpha(F)V
 
     .line 104
-    const-string v2, "Recorded continuously to /sdcard/keymousedebug/ - one txt per master-switch start, stops when it is turned off"
+    const-string v2, "Recorded continuously to /sdcard/keymousedebug/ - all kinds of logs, one group of txt per master-switch start; when the total exceeds 10 MB the oldest files are deleted"
 
-    const-string v3, "\u0417\u0430\u043f\u0438\u0441\u044c \u0432 /sdcard/keymousedebug/ - \u043e\u0434\u0438\u043d txt \u043d\u0430 \u043a\u0430\u0436\u0434\u043e\u0435 \u0432\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u0435, \u043e\u0441\u0442\u0430\u043d\u0430\u0432\u043b\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u043f\u0440\u0438 \u0432\u044b\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u0438"
+    const-string v3, "\u0417\u0430\u043f\u0438\u0441\u044c \u0432 /sdcard/keymousedebug/ - \u0432\u0441\u0435 \u0432\u0438\u0434\u044b \u043b\u043e\u0433\u043e\u0432, \u0433\u0440\u0443\u043f\u043f\u0430 txt \u043d\u0430 \u043a\u0430\u0436\u0434\u043e\u0435 \u0432\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u0435; \u043f\u0440\u0438 \u043f\u0440\u0435\u0432\u044b\u0448\u0435\u043d\u0438\u0438 10 \u041c\u0411 \u0443\u0434\u0430\u043b\u044f\u044e\u0442\u0441\u044f \u0441\u0430\u043c\u044b\u0435 \u0441\u0442\u0430\u0440\u044b\u0435 \u0444\u0430\u0439\u043b\u044b"
 
-    const-string v4, "/sdcard/keymousedebug/ \u306b\u5e38\u6642\u8a18\u9332 - \u30e1\u30a4\u30f3\u30b9\u30a4\u30c3\u30c1\u958b\u59cb\u3054\u3068\u306b1\u3064\u306etxt\u3001\u30aa\u30d5\u3067\u505c\u6b62"
+    const-string v4, "/sdcard/keymousedebug/ \u306b\u5e38\u6642\u8a18\u9332 - \u3059\u3079\u3066\u306e\u7a2e\u985e\u306e\u30ed\u30b0\u3001\u30e1\u30a4\u30f3\u30b9\u30a4\u30c3\u30c1\u958b\u59cb\u3054\u3068\u306btxt\u306e\u30b0\u30eb\u30fc\u30d7\u3001\u5408\u8a0810MB\u8d85\u3067\u53e4\u3044\u30d5\u30a1\u30a4\u30eb\u304b\u3089\u524a\u9664"
 
-    const-string v5, "\u6301\u7eed\u8bb0\u5f55\u5230 /sdcard/keymousedebug/\uff0c\u603b\u5f00\u5173\u6bcf\u5f00\u542f\u4e00\u6b21\u751f\u6210\u4e00\u4e2a txt\uff0c\u5173\u95ed\u603b\u5f00\u5173\u540e\u505c\u6b62"
+    const-string v5, "\u6301\u7eed\u8bb0\u5f55\u5168\u90e8\u65e5\u5fd7\u5230 /sdcard/keymousedebug/\uff0c\u603b\u5f00\u5173\u6bcf\u5f00\u542f\u4e00\u6b21\u751f\u6210\u4e00\u7ec4 txt\uff0c\u5408\u8ba1\u8d85\u8fc7 10MB \u65f6\u4ece\u6700\u65e7\u7684\u6587\u4ef6\u5f00\u59cb\u5220\u9664"
 
     invoke-static {p0, v2, v3, v4, v5}, Lcom/keymouse/tool/KmCfg;->L(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
@@ -176,13 +176,13 @@
     if-eqz v0, :cond_0
 
     .line 61
-    const-string v0, "Recording to /sdcard/keymousedebug/ (cleared at 10 MB)"
+    const-string v0, "Recording to /sdcard/keymousedebug/ (all logs; oldest deleted when total exceeds 10 MB)"
 
-    const-string v1, "\u0417\u0430\u043f\u0438\u0441\u044c \u0432 /sdcard/keymousedebug/ (\u043e\u0447\u0438\u0441\u0442\u043a\u0430 \u043f\u0440\u0438 10 \u041c\u0411)"
+    const-string v1, "\u0417\u0430\u043f\u0438\u0441\u044c \u0432 /sdcard/keymousedebug/ (\u0432\u0441\u0435 \u043b\u043e\u0433\u0438; \u0441\u0442\u0430\u0440\u044b\u0435 \u0443\u0434\u0430\u043b\u044f\u044e\u0442\u0441\u044f \u043f\u0440\u0438 \u043f\u0440\u0435\u0432\u044b\u0448\u0435\u043d\u0438\u0438 10 \u041c\u0411)"
 
-    const-string v2, "/sdcard/keymousedebug/ \u306b\u8a18\u9332\u4e2d(10MB\u3067\u81ea\u52d5\u30af\u30ea\u30a2)"
+    const-string v2, "/sdcard/keymousedebug/ \u306b\u8a18\u9332\u4e2d(\u5168\u30ed\u30b0\u30fb\u5408\u8a0810MB\u8d85\u3067\u53e4\u3044\u9806\u306b\u524a\u9664)"
 
-    const-string v3, "\u65e5\u5fd7\u8bb0\u5f55\u5230 /sdcard/keymousedebug/\uff08\u6ee1 10MB \u81ea\u52a8\u6e05\u7a7a\uff09"
+    const-string v3, "\u65e5\u5fd7\u8bb0\u5f55\u5230 /sdcard/keymousedebug/\uff08\u8bb0\u5f55\u5168\u90e8\u65e5\u5fd7\uff0c\u5408\u8ba1\u8d85 10MB \u4ece\u6700\u65e7\u7684\u5f00\u59cb\u5220\u9664\uff09"
 
     invoke-static {p0, v0, v1, v2, v3}, Lcom/keymouse/tool/KmCfg;->L(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
