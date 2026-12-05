@@ -58,7 +58,7 @@
     .local v2, "sc":I
     new-instance v3, Lcom/keymouse/tool/Daemon;
 
-    const/4 v4, 0x0
+    const/4 v4, 0x2
 
     invoke-direct {v3, p1, v1, v2, v4}, Lcom/keymouse/tool/Daemon;-><init>(Landroid/content/Context;III)V
 

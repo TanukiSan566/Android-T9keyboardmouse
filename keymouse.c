@@ -1219,7 +1219,102 @@ static void touch_swipe(int dx, int dy) {
     emit(g_touch_fd, EV_SYN, SYN_REPORT, 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* getevent 空转防护 (2026-12-05)                                       */
+/* ------------------------------------------------------------------ */
+/* 现象: 桌面/调试工具用 `getevent -l` 监听所有输入节点(含 keymouse-virtual-*)。
+ * 守护进程一旦重启或退出, UI_DEV_DESTROY 会让这些节点消失, 而 toolbox getevent
+ * 只处理 POLLIN, 对内核返回的 POLLHUP|POLLERR 不退出也不阻塞 -> 死循环占满一个核。
+ * 所以: 销毁虚拟设备之前, 先把还开着该节点的 getevent 结束掉(它们反正已没有东西可读,
+ * 使用方被 EOF 唤醒后可重新扫描); 启动时再扫一遍遗留(守护进程被 SIGKILL/崩溃时没机会做)。
+ * 只动 comm 为 getevent 的进程, 不碰别的程序。 */
+static int proc_comm_is(int pid, const char *want) {
+    char path[64], comm[64] = "";
+    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    if (fgets(comm, sizeof(comm), f)) comm[strcspn(comm, "\n")] = 0;
+    fclose(f);
+    return strcmp(comm, want) == 0;
+}
+
+/* 结束打开了 /dev/input/<evname> 的 getevent; evname==NULL 时只处理指向"已被删除节点"的。返回结束个数 */
+static int kill_getevent_watchers(const char *evname) {
+    int killed = 0, self = (int)getpid();
+    char want[96] = "";
+    if (evname) snprintf(want, sizeof(want), "/dev/input/%s", evname);
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        int pid = atoi(e->d_name);
+        if (pid <= 1 || pid == self) continue;
+        if (!proc_comm_is(pid, "getevent")) continue;
+        char fddir[64];
+        snprintf(fddir, sizeof(fddir), "/proc/%d/fd", pid);
+        DIR *fd = opendir(fddir);
+        if (!fd) continue;
+        struct dirent *fe;
+        int hit = 0;
+        while (!hit && (fe = readdir(fd)) != NULL) {
+            if (fe->d_name[0] == '.') continue;
+            char lp[128], tgt[256];
+            snprintf(lp, sizeof(lp), "%s/%s", fddir, fe->d_name);
+            ssize_t n = readlink(lp, tgt, sizeof(tgt) - 1);
+            if (n <= 0) continue;
+            tgt[n] = 0;
+            if (strncmp(tgt, "/dev/input/event", 16) != 0) continue;
+            if (evname) {
+                if (strcmp(tgt, want) == 0) hit = 1;
+            } else if (strstr(tgt, " (deleted)") != NULL) {
+                hit = 1;      /* 节点已被删除, 该 getevent 必然在空转 */
+            }
+        }
+        closedir(fd);
+        if (hit) { kill(pid, SIGKILL); killed++; }
+    }
+    closedir(d);
+    return killed;
+}
+
+/* 找出某个 uinput 设备对应的 eventN 节点名; 成功返回 0 */
+static int uinput_event_name(int ufd, char *out, size_t outsz) {
+    char sys[64] = "";
+#ifdef UI_GET_SYSNAME
+    if (ioctl(ufd, UI_GET_SYSNAME(sizeof(sys)), sys) < 0) sys[0] = 0;
+#endif
+    if (!sys[0]) return -1;
+    char dir[160];
+    snprintf(dir, sizeof(dir), "/sys/devices/virtual/input/%s", sys);
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *e;
+    int rc = -1;
+    while ((e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "event", 5) == 0) {
+            snprintf(out, outsz, "%s", e->d_name);
+            rc = 0;
+            break;
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+/* 销毁虚拟设备前调用: 先结束仍在监听它的 getevent */
+static void uinput_release_watchers(int ufd) {
+    char ev[64];
+    if (ufd < 0) return;
+    if (uinput_event_name(ufd, ev, sizeof(ev)) == 0) {
+        int k = kill_getevent_watchers(ev);
+        if (k > 0) logmsg("销毁 %s 前结束了 %d 个仍在监听它的 getevent (否则会空转吃 CPU)", ev, k);
+    }
+}
+
 static void destroy_uinput_devices(void) {
+    if (g_mouse_fd >= 0) uinput_release_watchers(g_mouse_fd);
+    if (g_touch_fd >= 0) uinput_release_watchers(g_touch_fd);
+    if (g_pass_fd  >= 0) uinput_release_watchers(g_pass_fd);
     if (g_mouse_fd >= 0) {
         ioctl(g_mouse_fd, UI_DEV_DESTROY);
         close(g_mouse_fd);
@@ -1608,6 +1703,7 @@ static void set_grab(int fd, int grab) {
 static int g_pass_kind = 0;      /* 0 没有  1 通用透传键盘  2 克隆的真键盘(全局防抖用) */
 static void pass_destroy(void) {
     if (g_pass_fd >= 0) {
+        uinput_release_watchers(g_pass_fd);
         ioctl(g_pass_fd, UI_DEV_DESTROY);
         close(g_pass_fd);
         g_pass_fd = -1;
@@ -5682,6 +5778,10 @@ int main(int argc, char **argv) {
         }
     }
     kill_other_instances();
+    {   /* 上一个守护进程被强杀/崩溃时没来得及清理: 扫掉遗留的空转 getevent */
+        int k = kill_getevent_watchers(NULL);
+        if (k > 0) logmsg("启动时清理了 %d 个监听已删除输入节点而空转的 getevent", k);
+    }
     write_pidfile(g_cfg.pidfile);
     pos_open();
     dot_paths_init();
